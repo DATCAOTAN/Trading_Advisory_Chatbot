@@ -3891,3 +3891,22 @@ Guest probe safety evidence is not permission to run generated code, and does no
 - FOCUSED_PASS plus complementary offline regression: 495 focused and
   4,471 neighboring tests passed, 158 subtests passed. 60 private-evidence
   skips, one ISO-building test deselected. No native re-verification.
+
+### G4 offline binding and continuous inspection (2026-12-17)
+
+- Dedicated replay preparation is implemented, not qualified. With the original
+  capture package available, add `--binding-capture-package <bound-package>` to
+  the pinned financial-snapshot preparation. Keep the resulting
+  `native_financial_binding_<sha256>.json` on HOST in research/results;
+  select its independently reviewed digest via `RESEARCH_NATIVE_FINANCIAL_BINDING_SHA256`.
+  Review the displayed target with the policy. Missing or changed pins block reuse.
+  Broker v2 stays distinct from prepared-only v3. No financial readback receipt exists.
+- For continuous diagnostics the independently reviewed HOST receipt also pins
+  `package_sha256` and `run_evidence_sha256`. Use the existing package publisher
+  and `publish_replay_result(..., run_evidence=...)` for unadmitted inputs.
+  Inspection repeats normalization from pinned raw bytes. Goal-Driven reports
+  carry, open end and post-window events separately, never independent OOS or P/L.
+- FOCUSED_PASS: 265 research/UI and 19 selected preparation tests (offline fixtures).
+  No native attempt. Missing private capture inputs and historical clock, cost and
+  contract evidence remain blockers. Next: obtain the original Service failure
+  lines before changing any financial expectation or attempting another run.

@@ -474,6 +474,8 @@ def main():
     inputs.add_argument("--verify-existing-media", type=Path)
     inputs.add_argument("--financial-snapshot", type=Path)
     parser.add_argument("--capture-comparison", type=Path)
+    parser.add_argument("--binding-capture-package", type=Path,
+                        help="Also prepare an inert HOST binding from the comparison-pinned capture strategy")
     parser.add_argument("--comparison-sha256")
     parser.add_argument("--manifest-sha256")
     parser.add_argument("--sha256")
@@ -482,14 +484,20 @@ def main():
     parser.add_argument("--prestart-manifest-sha256")
     parser.add_argument("--recovery-mode", choices=("CONFIGURATION_ONLY", "IMPORT"))
     args = parser.parse_args()
-    if args.financial_snapshot is None and any((args.capture_comparison, args.comparison_sha256)):
+    if args.financial_snapshot is None and any((args.capture_comparison, args.comparison_sha256, args.binding_capture_package)):
         parser.error("comparison inputs belong only to financial-snapshot preparation")
     if args.financial_snapshot is not None:
         if (not args.sha256 or not args.capture_comparison or not args.comparison_sha256
                 or any((args.manifest_sha256, args.prestart_folder, args.prestart_manifest_sha256, args.recovery_mode))):
             parser.error("financial candidate requires snapshot/comparison and their pins only")
+        comparison = args.capture_comparison.read_bytes()
         payload, manifest = prepare_financial_profile(args.financial_snapshot.read_bytes(), args.sha256,
-            args.capture_comparison.read_bytes(), args.comparison_sha256)
+            comparison, args.comparison_sha256)
+        if args.binding_capture_package:
+            from src.services.trading.research.native_replay import prepare_financial_binding
+            strategy = json.loads(args.binding_capture_package.read_bytes())["strategy"]
+            binding = canonical_bytes(prepare_financial_binding(manifest, json.loads(comparison), strategy))
+            payload[f"native_financial_binding_{checksum(binding)}.json"] = binding
     elif args.verify_existing_media is not None:
         if not args.manifest_sha256 or any((args.sha256, args.prestart_folder, args.prestart_manifest_sha256, args.recovery_mode)):
             parser.error("verification requires only existing media, manifest pin and output")

@@ -501,8 +501,27 @@ class RAGOrchestrator:
             raise ValueError("RESEARCH_REVISION_CONFLICT")
         return draft
 
+    def inspect_goal_financial_binding(self, session_id, key, revision_id):
+        from src.services.trading.research.data_integration import historical_requests
+        from src.services.trading.research.native_replay import financial_binding, financial_binding_pin
+
+        pin = financial_binding_pin()
+        if not pin:
+            return None
+        view = self.inspect_goal_research(session_id)
+        proposal = view["proposal"]
+        if view["key"] != key or not proposal or proposal.head.revision_id != revision_id or not view["pilot_review"]:
+            raise ValueError("RESEARCH_REVISION_CONFLICT")
+        requests, missing = historical_requests(proposal)
+        signals = self.inspect_goal_research_signals(session_id)
+        if missing or len(requests) != 1 or signals["status"] != "PASS":
+            raise ValueError("BACKTEST_APPROVED_SIGNALS_REQUIRED")
+        return financial_binding(Config.DATA_DIR / "research", pin, broker=requests[0].export.broker_symbol,
+            signal_sha256=signals["result_sha256"], signal_request=signals["request"],
+            tick=view["pilot_review"]["tick_source"])
+
     def review_goal_replay_policy(self, session_id, key, revision_id, fields, *, tick_approved, policy_approved,
-                                 source_only=False, delegated_by_operator=False):
+                                 source_only=False, delegated_by_operator=False, expected_binding_sha256=""):
         from src.services.trading.research.data_integration import cost_readiness
         from src.services.trading.research.historical_dataset import canonical_bytes, checksum
         from src.services.trading.research.native_backtest import _number
@@ -584,6 +603,12 @@ class RAGOrchestrator:
         reviewed = {"fields": fields, "cost_assumptions_sha256": checksum(canonical_bytes(costs["assumptions"])),
                     "tick": {name: tick[name] for name in ("dataset_id", "manifest_sha256", "data_sha256")},
                     "scope": scope.model_dump(mode="json"), "specification_sha256": review["specification_sha256"]}
+        binding = self.inspect_goal_financial_binding(session_id, key, revision_id)
+        if (not binding and (record.get("pilot_policy_review") or {}).get("financial_binding_sha256")
+                or expected_binding_sha256 != (binding["binding_sha256"] if binding else "")):
+            raise ValueError("BACKTEST_FINANCIAL_BINDING_NOT_REVIEWED")
+        if binding:
+            reviewed["financial_binding_sha256"] = expected_binding_sha256
         saved = {**record, "pilot_policy_review": reviewed}
         if saved != record and not history.save_research_state(session_id, count=len(messages), tail=tail, key=key,
                                                                expected=record, record=saved):
@@ -710,7 +735,11 @@ class RAGOrchestrator:
         policy = {"profile": PROFILE, **reviewed["fields"], "side": "BUY", "deviation_points": 0,
                   "signal_sha256": signal, "tick_dataset_sha256": tick["data_sha256"],
                   "cost_assumptions_sha256": reviewed["cost_assumptions_sha256"]}
+        from src.services.trading.research.native_replay import financial_binding_pin
+        if "financial_binding_sha256" in reviewed:
+            policy["financial_binding_sha256"] = reviewed["financial_binding_sha256"]
         package = prepare_replay(root, proposal, record, policy, reviewed_policy_sha256=checksum(canonical_bytes(policy)),
+                                 trusted_binding_sha256=financial_binding_pin(),
                                  now=datetime.now(timezone.utc), continuous=continuous, tick_source=ApprovedHistoricalSource(
                                      dataset_folder(root, tick["dataset_id"]), tick["manifest_sha256"], scope))
         return publish_replay_package(root, package).name

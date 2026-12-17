@@ -4,6 +4,7 @@ from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP, localcontext
 import io
+import os
 from pathlib import Path
 import re
 
@@ -13,7 +14,7 @@ from .evidence_verification import ApprovedHistoricalSource, MT5_SOURCE
 from .historical_dataset import canonical_bytes, checksum, load_dataset, utc
 from .historical_signals import inspect_signal_request, load_signal_result
 from .input_package import _local, _publish
-from .native_backtest import _number, _performance, _pin, readiness
+from .native_backtest import _number, _object, _performance, _pin, readiness
 
 
 MODE = "VERIFIED_SIGNAL_REPLAY_BACKTEST"
@@ -79,9 +80,7 @@ def prepare_capture(root, proposal, record, *, tester_assumptions, now):
         writer.writerow([date, time[:8], *[row[name] for name in
             ("open", "high", "low", "close", "tick_volume", "real_volume", "spread")]])
     bars_tsv = stream.getvalue()
-    rows = [{**{k: row[k] for k in ("signal_time", "rule", "action", "triggered")}, "diagnostic_partition": part}
-            for part in ("IS", "OOS") for row in result["partitions"][part]]
-    rows.sort(key=lambda row: (row["signal_time"], row["rule"]))
+    rows = replay_signals(result, "CONTINUOUS")
     if not rows or len(rows) > 100000:
         raise ValueError("BACKTEST_CAPTURE_IMPORT_LIMIT_EXCEEDED")
     custom_symbol = "G4CAP_" + tick["data_sha256"][:12]
@@ -379,7 +378,88 @@ def preview_buy_policy(contract, quotes, windows, step, *, scenario=None):
     return result
 
 
-def prepare_replay(root, proposal, record, policy, *, reviewed_policy_sha256, now, tick_source=None, continuous=False):
+def replay_signals(result, part):
+    names = ("IS", "OOS") if part == "CONTINUOUS" else (part,)
+    rows = [{**{k: row[k] for k in ("signal_time", "rule", "action", "triggered")},
+             **({"diagnostic_partition": name} if part == "CONTINUOUS" else {})}
+            for name in names for row in result["partitions"][name]]
+    return sorted(rows, key=lambda row: (row["signal_time"], row["rule"]))
+
+
+def financial_binding_pin():
+    return os.environ.get("RESEARCH_NATIVE_FINANCIAL_BINDING_SHA256", "")
+
+
+def prepare_financial_binding(manifest, comparison, capture_strategy):
+    """Inert sidecar; only a separately selected HOST digest makes it an input."""
+    binding = {"schema_version": "r1-native-financial-binding/v1", "manifest": manifest,
+               "manifest_sha256": checksum(canonical_bytes(manifest)), "tester_symbol": manifest["symbol"],
+               "comparison": comparison, "capture_strategy": capture_strategy}
+    _validate_binding(binding, manifest["broker_origin"], capture_strategy["signal_sha256"], capture_strategy["tick_source"])
+    return binding
+
+
+def financial_binding(root, pin, *, broker, signal_sha256, signal_request, tick):
+    """Resolve a host-selected, inert profile against its original capture chain."""
+    if not _pin(pin):
+        raise ValueError("BACKTEST_FINANCIAL_BINDING_REQUIRED")
+    try:
+        binding = _object(root, "native_financial_binding", pin)
+        _validate_binding(binding, broker, signal_sha256, tick)
+        if canonical_bytes(binding["capture_strategy"]["signal_request"]) != canonical_bytes(signal_request):
+            raise ValueError("BACKTEST_FINANCIAL_BINDING_MISMATCH")
+        profile = binding["manifest"]
+        return {"binding_sha256": pin, "manifest_sha256": binding["manifest_sha256"],
+                "capture_scope_sha256": binding["capture_strategy"]["capture_sha256"],
+                "source_ticks": profile["source_ticks"], "tick_matches": binding["comparison"]["tick_matches"],
+                "signal_matches": binding["comparison"]["signal_matches"], "broker_origin": broker,
+                "snapshot_sha256": profile["snapshot_sha256"], "capture_symbol": profile["preserved_symbol"],
+                "tester_symbol": profile["symbol"], "qualification": profile["status"], "execution_allowed": False}
+    except (OSError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("BACKTEST_FINANCIAL_BINDING_UNAVAILABLE") from exc
+
+
+def _validate_binding(binding, broker, signal_sha256, tick):
+    try:
+        profile, comparison, capture = (binding[name] for name in ("manifest", "comparison", "capture_strategy"))
+        target, alias = profile["symbol"], profile["preserved_symbol"]
+        if (binding["schema_version"] != "r1-native-financial-binding/v1"
+                or binding["manifest_sha256"] != checksum(canonical_bytes(profile))
+                or profile["schema_version"] != "g4-financial-profile-candidate/v1"
+                or profile["status"] != "PREPARED_NOT_NATIVE_VERIFIED"
+                or profile["historical_validity"] != "UNKNOWN_CURRENT_SNAPSHOT_ONLY"
+                or any(profile[name] is not False for name in
+                       ("execution_allowed", "profile_creation_authorized", "tester_run_authorized"))
+                or not _pin(profile["snapshot_sha256"])
+                or any(not _pin(profile["files"][name]) for name in ("G4FinancialProfile.mq5", "G4FinancialProfilePins.mqh"))
+                or profile["broker_origin"] != broker or binding["tester_symbol"] != target
+                or any(not re.fullmatch(r"[A-Za-z0-9_.#-]{1,31}", name) for name in (target, alias))
+                or len({name.casefold() for name in (target, alias, broker)}) != 3
+                or profile["comparison_sha256"] != checksum(canonical_bytes(comparison))
+                or not _pin(profile["source_capture_sha256"])
+                or profile["source_capture_sha256"] != comparison["capture_sha256"]
+                or comparison["schema_version"] != "r1-native-capture-comparison/v1"
+                or comparison["byte_comparison"] != "MATCH"
+                or comparison["strategy_sha256"] != checksum(canonical_bytes(capture))
+                or capture["schema_version"] != "r1-native-capture/v1"
+                or not _pin(capture["capture_sha256"]) or capture["archive_status"] != "PARTIAL"
+                or any(obj["purpose"] != "CAPTURE_ONLY" or obj["execution_allowed"] is not False
+                       or obj["financial_certification"] is not False for obj in (comparison, capture))
+                or capture["simulate_orders"] is not False or capture["custom_symbol"] != alias
+                or capture["signal_sha256"] != signal_sha256 or not _pin(signal_sha256)
+                or comparison["native_execution_attested"] is not False
+                or any(type(value) is not int or value <= 0 for value in
+                       (profile["source_ticks"], profile["source_bars"], comparison["tick_matches"], comparison["signal_matches"]))
+                or capture["tick_count"] != profile["source_ticks"] or comparison["tick_matches"] > capture["tick_count"]
+                or not _pin(tick["manifest_sha256"]) or not _pin(tick["data_sha256"])
+                or any(capture["tick_source"][key] != tick[key] for key in ("dataset_id", "manifest_sha256", "data_sha256"))):
+            raise ValueError("BACKTEST_FINANCIAL_BINDING_MISMATCH")
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("BACKTEST_FINANCIAL_BINDING_MISMATCH") from exc
+
+
+def prepare_replay(root, proposal, record, policy, *, reviewed_policy_sha256, now, tick_source=None, continuous=False,
+                   trusted_binding_sha256=""):
     """Project only the current approved signal artifact and an explicitly reviewed policy."""
     if type(continuous) is not bool:
         raise ValueError("BACKTEST_REPLAY_LIFECYCLE_UNSUPPORTED")
@@ -403,6 +483,10 @@ def prepare_replay(root, proposal, record, policy, *, reviewed_policy_sha256, no
     fields = {"profile", "signal_sha256", "side", "volume", *brackets, "risk_cap",
               "currency", "server_utc_offset_seconds", "max_signal_delay_ms", "tick_dataset_sha256",
               "cost_assumptions_sha256", "deviation_points", "risk_fraction", "initial_deposit", "leverage"}
+    if trusted_binding_sha256 or "financial_binding_sha256" in policy:
+        if not _pin(trusted_binding_sha256) or policy.get("financial_binding_sha256") != trusted_binding_sha256:
+            raise ValueError("BACKTEST_FINANCIAL_BINDING_NOT_REVIEWED")
+        fields.add("financial_binding_sha256")
     if (set(policy) != fields or policy["profile"] not in {PROFILE, RELATIVE_PROFILE} or policy["signal_sha256"] != pin
             or (relative and policy["side"] != "BUY")
             or policy["side"] not in {"BUY", "SELL"} or not _pin(policy["tick_dataset_sha256"])
@@ -429,6 +513,11 @@ def prepare_replay(root, proposal, record, policy, *, reviewed_policy_sha256, no
     window = descriptor["evaluation_window"]
     start, split, end = (int(utc(window[key]).timestamp()) for key in ("start", "split", "end"))
     tick_manifest, quotes = _approved_ticks(tick_source, proposal.scope, export, policy, start, end, now)
+    binding = financial_binding(root, trusted_binding_sha256, broker=export.broker_symbol, signal_sha256=pin,
+        signal_request=descriptor,
+        tick={"dataset_id": tick_manifest["dataset_id"], "manifest_sha256": tick_manifest["manifest_checksum"],
+              "data_sha256": tick_manifest["data_checksum"]}) if trusted_binding_sha256 else None
+    tester_symbol = binding["tester_symbol"] if binding else export.broker_symbol
     contract = tick_manifest["contract"]
     if relative and (any(key not in contract for key in ("trade_stops_level", "point", "digits"))
                      or _number(str(contract["trade_stops_level"])) < 0):
@@ -444,15 +533,18 @@ def prepare_replay(root, proposal, record, policy, *, reviewed_policy_sha256, no
         entry_buffer, modeled_cost = _scenario_cost(tick_manifest["contract"], policy["volume"],
             str(commission["value"]), str(slippage["value"]))
     tick_times = [row[0] for row in quotes]
+    if binding:
+        left, right = (bisect_left(tick_times, stamp * 1000) for stamp in (start, end))
+        scope = {"start": start, "end": end, "split": split, "signals": replay_signals(result, "CONTINUOUS"),
+                 "ticks": quotes[left:right + 1]}
+        if (binding["capture_scope_sha256"] != checksum(canonical_bytes(scope))
+                or binding["source_ticks"] != tick_manifest["record_count"]
+                or binding["tick_matches"] != len(scope["ticks"]) or binding["signal_matches"] != len(scope["signals"])):
+            raise ValueError("BACKTEST_FINANCIAL_BINDING_SCOPE_MISMATCH")
     partitions = {}
     windows = (("CONTINUOUS", start, end),) if continuous else (("IS", start, split), ("OOS", split, end))
     for part, first, last in windows:
-        observations = ([{**row, "diagnostic_partition": name} for name in ("IS", "OOS")
-                         for row in result["partitions"][name]] if continuous
-                        else result["partitions"][part])
-        signal_fields = ("signal_time", "rule", "action", "triggered") + (("diagnostic_partition",) if continuous else ())
-        rows = [{k: row[k] for k in signal_fields}
-                for row in sorted(observations, key=lambda row: (row["signal_time"], row["rule"]))]
+        rows = replay_signals(result, part)
         triggers = [row["signal_time"] for row in rows if row["triggered"] is True]
         if not rows or len(triggers) != len(set(triggers)):
             raise ValueError("BACKTEST_REPLAY_AMBIGUOUS_OR_EMPTY_SCHEDULE")
@@ -488,7 +580,7 @@ def prepare_replay(root, proposal, record, policy, *, reviewed_policy_sha256, no
                     raise ValueError(f"BACKTEST_REPLAY_SIGNAL_STRESSED_BRACKET_MISMATCH:{part}:{row['signal_time']}")
                 if loss + modeled_cost > budget:
                     raise ValueError(f"BACKTEST_REPLAY_SIGNAL_SNAPSHOT_RISK_EXCEEDED:{part}:{row['signal_time']}")
-        ini = _tester_ini(export.broker_symbol, export.timeframe, part, first, last, policy)
+        ini = _tester_ini(tester_symbol, export.timeframe, part, first, last, policy)
         partitions[part] = {"start": first, "end": last, "signals": rows, "ticks": quotes[left:boundary + 1],
                             "tester_ini": ini}
     strategy = {"schema_version": "r1-native-replay-strategy/v2", "mode": MODE, "policy": policy,
@@ -497,6 +589,9 @@ def prepare_replay(root, proposal, record, policy, *, reviewed_policy_sha256, no
                 "timeframe": export.timeframe, "execution_allowed": False,
                 "tick_source": {key: tick_manifest[key] for key in ("dataset_id", "manifest_checksum", "data_checksum")},
                 "partition_sha256": {part: checksum(canonical_bytes(value)) for part, value in partitions.items()}}
+    if binding:
+        strategy.update(schema_version="r1-native-replay-strategy/v3", financial_binding=binding,
+                        canonical_symbol=export.canonical_symbol, tester_symbol=tester_symbol)
     if relative:
         strategy["bracket_contract"] = {"version": RELATIVE_PROFILE, "reference": "REQUEST_ASK",
             "rounding": "TICK_HALF_UP", "contract": contract,
@@ -508,21 +603,31 @@ def prepare_replay(root, proposal, record, policy, *, reviewed_policy_sha256, no
             "open_end": "OPEN_AT_WINDOW_END_INCONCLUSIVE", "OOS": "CARRY_OVER_DIAGNOSTIC_NOT_INDEPENDENT"}
     strategy_pin = checksum(canonical_bytes(strategy))
     for part, partition in partitions.items():
-        rows = partition["signals"]
-        header = ["SIGNAL_REPLAY_V3" if continuous else "SIGNAL_REPLAY_V2" if relative else "SIGNAL_REPLAY_V1", strategy_pin, part, export.broker_symbol,
-                  timeframe_duration_seconds(export.timeframe), partition["start"], partition["end"], policy["server_utc_offset_seconds"],
-                  policy["side"], *[policy[k] for k in ("volume", *brackets, "risk_cap",
-                  "max_signal_delay_ms", "currency", "deviation_points", "risk_fraction")], len(rows)]
-        if relative:
-            header.extend([contract[name] for name in ("trade_tick_size", "point", "trade_stops_level",
-                "volume_min", "volume_max", "volume_step", "trade_tick_value")])
-            header.extend([str(commission["value"]), str(slippage["value"])])
-        if continuous:
-            header.append(split)
-        schedule = _csv([header, *[(row["signal_time"], index, row["action"], int(row["triggered"]))
-                                   for index, row in enumerate(rows)], ["END"]])
+        schedule = _replay_schedule(strategy, strategy_pin, part, partition, assumptions)
         partition.update(schedule_csv=schedule, schedule_sha256=checksum(schedule.encode("ascii")))
     return {"strategy": strategy, "strategy_sha256": strategy_pin, "partitions": partitions}
+
+
+def _replay_schedule(strategy, strategy_pin, part, partition, assumptions):
+    policy = strategy["policy"]
+    tester_symbol = strategy.get("tester_symbol", strategy["broker_symbol"])
+    relative = policy["profile"] == RELATIVE_PROFILE
+    continuous = part == "CONTINUOUS"
+    brackets = ("stop_distance", "target_distance") if relative else ("stop_loss", "take_profit")
+    rows = partition["signals"]
+    header = ["SIGNAL_REPLAY_V3" if continuous else "SIGNAL_REPLAY_V2" if relative else "SIGNAL_REPLAY_V1", strategy_pin, part, tester_symbol,
+              timeframe_duration_seconds(strategy["timeframe"]), partition["start"], partition["end"], policy["server_utc_offset_seconds"],
+              policy["side"], *[policy[k] for k in ("volume", *brackets, "risk_cap",
+              "max_signal_delay_ms", "currency", "deviation_points", "risk_fraction")], len(rows)]
+    if relative:
+        contract = strategy["bracket_contract"]["contract"]
+        header.extend([contract[name] for name in ("trade_tick_size", "point", "trade_stops_level",
+            "volume_min", "volume_max", "volume_step", "trade_tick_value")])
+        header.extend([str(assumptions[name]["value"]) for name in ("commission", "slippage")])
+    if continuous:
+        header.append(strategy["lifecycle"]["split"])
+    return _csv([header, *[(row["signal_time"], index, row["action"], int(row["triggered"]))
+                               for index, row in enumerate(rows)], ["END"]])
 
 
 def publish_replay_package(root, package):
@@ -709,6 +814,28 @@ def _partition(text, part, strategy_pin, expected, policy, contract=None, lifecy
     if lifecycle:
         if set(states) != {"IS_BOUNDARY", "WINDOW_END"} or len(open_positions) > 1:
             raise ValueError("BACKTEST_REPLAY_BOUNDARY_STATE_INCOMPLETE")
+        times = [point["time_ms"] for point in equity]
+        if (times != sorted(times) or times[0] != expected["start"] * 1000 or times[-1] != end
+                or any(_number(point["equity"]) < 0 for point in equity)
+                or len(post_window) > len(open_positions) or any(deal["entry_enum"] != 1 for deal in post_window)):
+            raise ValueError("BACKTEST_REPLAY_LIFECYCLE_INVALID")
+        previous = expected["start"] * 1000
+        ids = {"deal": set(), "order": set()}
+        for trade in lifecycles:
+            entry = trade["entry"]
+            if entry["time_ms"] < previous or entry["time_ms"] >= end:
+                raise ValueError("BACKTEST_REPLAY_POSITION_OVERLAP")
+            previous = end if "exit" not in trade else trade["exit"]["time_ms"]
+            if "exit" in trade and not entry["time_ms"] <= previous < end:
+                raise ValueError("BACKTEST_REPLAY_EXIT_TIMING_INVALID")
+            for leg in (entry, trade.get("exit")):
+                if leg is None:
+                    continue
+                if (_number(leg["volume"]) != _number(policy["volume"]) or _number(leg["price"]) <= 0
+                        or any(leg[key] in used for key, used in ids.items())):
+                    raise ValueError("BACKTEST_REPLAY_LIFECYCLE_INVALID")
+                for key, used in ids.items():
+                    used.add(leg[key])
         for label, state in states.items():
             curve_time = expected["end"] * 1000 if label == "WINDOW_END" else state["observed_at_ms"]
             if { _number(point["equity"]) for point in equity if point["time_ms"] == curve_time } != {_number(state["equity"])}:
@@ -758,7 +885,14 @@ def normalize_replay(package, captures, *, run_evidence, trusted_run_evidence_sh
         raise ValueError("BACKTEST_REPLAY_LIFECYCLE_UNSUPPORTED")
     capture_sha256 = run_evidence.get("capture_sha256", {})
     tester_binary_sha256 = run_evidence.get("tester_binary_sha256")
-    if (strategy.get("schema_version") != "r1-native-replay-strategy/v2"
+    dedicated = strategy.get("schema_version") == "r1-native-replay-strategy/v3"
+    if (not dedicated and (strategy.get("schema_version") != "r1-native-replay-strategy/v2"
+            or any(key in strategy for key in ("financial_binding", "tester_symbol"))
+            or "financial_binding_sha256" in strategy["policy"])
+            or set(package["partitions"]) != parts or set(strategy["partition_sha256"]) != parts
+            or strategy["policy_sha256"] != checksum(canonical_bytes(strategy["policy"]))
+            or strategy["signal_sha256"] != strategy["policy"]["signal_sha256"]
+            or strategy["tick_source"]["data_checksum"] != strategy["policy"]["tick_dataset_sha256"]
             or strategy["mode"] != MODE or strategy["execution_allowed"] is not False
             or checksum(canonical_bytes(strategy)) != pin or not _pin(tester_binary_sha256)
             or set(captures) != parts or set(capture_sha256) != set(captures)
@@ -770,9 +904,27 @@ def normalize_replay(package, captures, *, run_evidence, trusted_run_evidence_sh
             or type(run_evidence.get("execution_delay_ms")) is not int or run_evidence["execution_delay_ms"] != 0
             or run_evidence.get("optimization") is not False):
         raise ValueError("BACKTEST_REPLAY_BINDING_INVALID")
+    symbol = strategy["broker_symbol"]
+    if dedicated:
+        binding = strategy["financial_binding"]
+        symbol = binding["tester_symbol"]
+        if (not _pin(binding["binding_sha256"]) or binding["binding_sha256"] != strategy["policy"]["financial_binding_sha256"]
+                or run_evidence.get("financial_binding_sha256") != binding["binding_sha256"]
+                or run_evidence.get("tester_symbol") != symbol or symbol != strategy["tester_symbol"]
+                or symbol in (strategy["broker_symbol"], binding["capture_symbol"])):
+            raise ValueError("BACKTEST_FINANCIAL_BINDING_MISMATCH")
+    elif "financial_binding_sha256" in run_evidence or run_evidence.get("tester_symbol", symbol) != symbol:
+        raise ValueError("BACKTEST_FINANCIAL_BINDING_MISMATCH")
     raw = {}
     for part in sorted(parts):
         partition = package["partitions"][part]
+        schedule = list(csv.reader(io.StringIO(partition["schedule_csv"]), strict=True))
+        if (not schedule or schedule[0][1:4] != [pin, part, symbol]
+                or schedule[1:] != [[str(s["signal_time"]), str(idx), s["action"], str(int(s["triggered"]))]
+                                   for idx, s in enumerate(partition["signals"])] + [["END"]]
+                or partition["tester_ini"] != _tester_ini(symbol, strategy["timeframe"], part,
+                    partition["start"], partition["end"], strategy["policy"])):
+            raise ValueError("BACKTEST_REPLAY_SCHEDULE_MISMATCH")
         if (checksum(canonical_bytes({key: partition[key] for key in ("start", "end", "signals", "ticks", "tester_ini")})) != strategy["partition_sha256"][part]
                 or checksum(partition["schedule_csv"].encode("ascii")) != partition["schedule_sha256"]
                 or run_evidence.get("schedule_sha256", {}).get(part) != partition["schedule_sha256"]):
@@ -781,6 +933,10 @@ def normalize_replay(package, captures, *, run_evidence, trusted_run_evidence_sh
         if not isinstance(data, bytes) or len(data) > 12 * 1024 * 1024 or checksum(data) != capture_sha256[part]:
             raise ValueError("BACKTEST_REPLAY_CAPTURE_CHECKSUM_MISMATCH")
         raw[part] = data.decode("ascii")
+    # No qualified native readback contract exists yet. A host selection or a
+    # claim in run evidence cannot promote a prepared v3 profile.
+    if dedicated:
+        raise ValueError("BACKTEST_FINANCIAL_NATIVE_QUALIFICATION_REQUIRED")
     with localcontext() as context:
         context.prec = 64
         reports = {part: _partition(raw[part], part, pin, package["partitions"][part], strategy["policy"],
@@ -801,11 +957,16 @@ def normalize_replay(package, captures, *, run_evidence, trusted_run_evidence_sh
     return result, payload
 
 
-def publish_replay_result(root, result, raw):
+def publish_replay_result(root, result, raw, *, run_evidence=None):
     """Stage unadmitted bytes only. The separately reviewed host receipt is mandatory for UI display."""
     directory = _local(root / "results")
     if checksum(raw) != result["native_report_sha256"] or result.get("evaluation_mode") != MODE:
         raise ValueError("BACKTEST_REPLAY_CAPTURE_CHECKSUM_MISMATCH")
     directory.mkdir(exist_ok=True)
+    if run_evidence is not None:
+        evidence = canonical_bytes(run_evidence)
+        if checksum(evidence) != result["run_evidence_sha256"]:
+            raise ValueError("BACKTEST_REPLAY_BINDING_INVALID")
+        _publish(directory, evidence, prefix="native_run_evidence")
     _publish(directory, raw, prefix="native_tester_raw", suffix="bin")
     return _publish(directory, canonical_bytes(result), prefix="native_tester_result")

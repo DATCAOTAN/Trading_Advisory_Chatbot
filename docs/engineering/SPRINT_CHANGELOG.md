@@ -3671,3 +3671,20 @@ Verification: `FOCUSED_PASS` / `NATIVE_RUNTIME_ACCEPTANCE_PENDING`
   Python syntax and PowerShell parsing passed. No native execution,
   production change, broker operation or trusted receipt. Continue on main
   after integration, not from the two dirty historical branches.
+
+## 2026-12-17 - G4 financial replay identity and continuous diagnostics
+
+- Added optional HOST-pinned binding from candidate manifest, capture comparison
+  and strategy. Reviewed v3 binds source, capture alias, target, schedule and INI.
+  Static preparation cannot attest native financial qualification or authorize runs.
+- Preserved broker v2, CAPTURE_ONLY and standard IS/OOS admission. Continuous
+  admission requires an independent receipt and matching package, raw captures,
+  run evidence and recomputed diagnostic. Streamlit shows boundary positions,
+  signals, native exit reasons and post-window events without a performance table.
+  Verdict remains INCONCLUSIVE; no forced close or promotion.
+- FOCUSED_PASS with Windows venv pytest: 265 passed across native replay/backtest,
+  Goal-Driven workflow/data, features, signals and capture lifecycle. Import tooling
+  selection: 19 passed, 118 deselected. No private inputs used for acceptance.
+  No changes to pinned native code, trading authority or production services.
+- Financial Profile remains blocked before creation; exact failing predicate
+  unknown. No native readiness or FULL_BACKTEST result inferred.

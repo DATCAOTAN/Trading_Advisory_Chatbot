@@ -621,6 +621,21 @@ def _render_goal_replay_review(orchestrator, session_id, view, proposal) -> None
         st.text("Offline symbol and clock still require qualification. This review cannot start Tester.")
         costs = cost_readiness(proposal)
         st.json(costs, expanded=False)
+        try:
+            binding = orchestrator.inspect_goal_financial_binding(session_id, view["key"], revision)
+        except (OSError, ValueError):
+            st.warning("Financial target unavailable or mismatched. Replay policy review blocked.")
+            return
+        pin = binding["binding_sha256"] if binding else ""
+        if binding:
+            st.json(binding)
+            st.warning("Financial target: preparation only. Native readback and historical qualification required.")
+        if saved and saved.get("financial_binding_sha256", "") != pin:
+            st.warning("Financial binding changed. Review the policy again before preparation.")
+            if not pin:
+                return
+            saved = None
+        suffix += "_" + pin
         brackets = view.get("pilot_bracket_revisions", [])
         if brackets and brackets[-1]["revision_id"] == revision:
             st.text("Entry-relative bracket: APPROVED_RESEARCH_BRACKET_ONLY")
@@ -629,6 +644,20 @@ def _render_goal_replay_review(orchestrator, session_id, view, proposal) -> None
                        "Native symbol, clock and rollover/swap remain unresolved; Tester is not authorized.")
             st.text("Continuous replay preserves positions across IS/OOS. An open final position is "
                     "OPEN_AT_WINDOW_END / INCONCLUSIVE; no forced EXIT or realized-return PASS.")
+            if costs["missing"] or view.get("pilot_scenario_draft"):
+                st.warning("Policy preparation blocked pending confirmed costs and rollover evidence.")
+                return
+            locked = brackets[-1]["policy"]
+            with st.form(f"pilot_relative_{suffix}"):
+                names = [name for name in review["missing_review"]["policy"] if name not in ("stop_loss", "take_profit")]
+                fields = {name: str(locked[name]) if name in locked else st.text_input(name)
+                          for name in (*names, "profile", "stop_distance", "target_distance")}
+                tick = st.checkbox("Approve this exact PARTIAL tick archive for this pilot only")
+                policy = st.checkbox("Approve the locked relative policy, displayed target and confirmed costs")
+                if st.form_submit_button("Record continuous replay decisions"):
+                    orchestrator.review_goal_replay_policy(session_id, view["key"], revision, fields,
+                        tick_approved=tick, policy_approved=policy, expected_binding_sha256=pin)
+                    st.rerun()
             return
         delegated = view.get("pilot_scenario_draft")
         proposed = {}
@@ -657,7 +686,7 @@ def _render_goal_replay_review(orchestrator, session_id, view, proposal) -> None
             policy = st.checkbox("Approve the fixed replay policy above and the confirmed costs")
             if st.form_submit_button("Record tick and policy decisions"):
                 orchestrator.review_goal_replay_policy(session_id, view["key"], revision, fields,
-                                                       tick_approved=tick, policy_approved=policy)
+                                                       tick_approved=tick, policy_approved=policy, expected_binding_sha256=pin)
                 st.rerun()
 
 
@@ -819,27 +848,44 @@ def _render_goal_research_signals(orchestrator, session_id, key, proposal):
                     index = st.number_input(f"{partition} observation details (row)", min_value=1, max_value=len(rows),
                                             key=f"signal_detail_{partition}_{view['result_sha256']}")
                     st.json(rows[index - 1], expanded=False)
-    _render_native_backtest(proposal, view)
-    if view["status"] == "PASS" and orchestrator.inspect_goal_research(session_id).get("pilot_policy_review"):
+    pilot = orchestrator.inspect_goal_research(session_id)
+    reviewed = pilot.get("pilot_policy_review") or {}
+    _render_native_backtest(proposal, view, reviewed.get("financial_binding_sha256", ""))
+    if view["status"] == "PASS" and reviewed:
         if st.button("Prepare approved native replay package", key=f"pilot_prepare_{key}_{revision_id}"):
-            pilot = orchestrator.inspect_goal_research(session_id)
-            st.text(orchestrator.prepare_goal_native_replay(session_id, key, revision_id,
-                continuous=bool(pilot.get("pilot_bracket_revisions"))))
+            try:
+                st.text(orchestrator.prepare_goal_native_replay(session_id, key, revision_id,
+                    continuous=bool(pilot.get("pilot_bracket_revisions"))))
+            except (ValueError, OSError) as exc:
+                st.warning(str(exc) if re.fullmatch(r"BACKTEST_[A-Z0-9_]+", str(exc)) else "REPLAY_PREPARATION_BLOCKED")
 
 
-def _render_native_backtest(proposal, signals):
+def _render_native_backtest(proposal, signals, reviewed_binding_sha256=""):
     import os
     from datetime import datetime, timezone
     from src.services.trading.research.native_backtest import inspect_native_backtest
 
     report = inspect_native_backtest(Config.DATA_DIR / "research", proposal, signals,
-        trusted_receipt_sha256=os.getenv("RESEARCH_NATIVE_TESTER_RECEIPT_SHA256", ""))
+        trusted_receipt_sha256=os.getenv("RESEARCH_NATIVE_TESTER_RECEIPT_SHA256", ""),
+        reviewed_binding_sha256=reviewed_binding_sha256)
     with st.expander("MT5 Strategy Tester research", expanded=True):
         st.text(f"{report['status']} | {report['research_verdict']}")
         for blocker in report["blockers"]:
             st.warning(blocker)
         if report["costs_missing"]:
             st.text("Missing cost evidence: " + ", ".join(report["costs_missing"]))
+        if report.get("diagnostic"):
+            facts = report["diagnostic"]
+            st.text(f"Continuous replay | {facts['status']} | Tester build {report['tester_build']}")
+            st.warning("Diagnostic only. Carry-over OOS is not independent. No financial certification or realized performance PASS.")
+            st.text(f"Signals: {facts['triggered']['ENTRY']} ENTRY / {facts['triggered']['EXIT']} EXIT. "
+                    f"Native positions: {facts['closed_positions']} closed, {facts['open_at_end']} open at window end.")
+            for label, state in facts["boundaries"].items():
+                observed = datetime.fromtimestamp(state["observed_at_ms"] / 1000, timezone.utc).isoformat()
+                st.text(f"{label} | {observed} | {state['side']}")
+            st.json({"observations": facts["observations"], "native_exit_reasons": facts["exit_reasons"],
+                     "post_window_not_strategy_exits": facts["post_window"]})
+            st.json(report["provenance"], expanded=False)
         if report["performance"] is not None:
             if report["evaluation_mode"]:
                 st.text(f"{report['evaluation_mode']} | {report['signal_parity']}")

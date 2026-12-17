@@ -612,6 +612,34 @@ def test_financial_candidate_cli_is_prepare_only_no_overwrite(financial_candidat
     assert {p.name: p.read_bytes() for p in output.iterdir()} == before
 
 
+def test_financial_candidate_cli_links_only_comparison_pinned_strategy(financial_candidate, tmp_path, monkeypatch):
+    snapshot, comparison = financial_candidate
+    strategy = dict(schema_version="r1-native-capture/v1", purpose="CAPTURE_ONLY", execution_allowed=False,
+                    simulate_orders=False, financial_certification=False, custom_symbol="XAUUSD_G4Rf0386d9a",
+                    signal_sha256="a" * 64, capture_sha256="b" * 64, archive_status="PARTIAL", tick_count=63156,
+                    tick_source=dict(dataset_id="fixture", manifest_sha256="c" * 64, data_sha256="d" * 64))
+    old_suffix = checksum(canonical_bytes(comparison))[:8]
+    comparison["strategy_sha256"] = checksum(canonical_bytes(strategy))
+    new_suffix = checksum(canonical_bytes(comparison))[:8]
+    helper = tmp_path / "G4FinancialProfile.mq5"
+    helper.write_text(helper.read_text().replace(old_suffix, new_suffix))
+    a, b, package, output = (tmp_path / name for name in ("snapshot", "comparison", "package", "prepared"))
+    a.write_bytes(canonical_bytes(snapshot))
+    b.write_bytes(canonical_bytes(comparison))
+    monkeypatch.setattr("sys.argv", ["g4_prepare_import", "--financial-snapshot", str(a), "--sha256", checksum(a.read_bytes()),
+        "--capture-comparison", str(b), "--comparison-sha256", checksum(b.read_bytes()),
+        "--binding-capture-package", str(package), "--output", str(output)])
+    package.write_bytes(canonical_bytes({"strategy": dict(strategy, custom_symbol="wrong")}))
+    with pytest.raises(ValueError, match="BINDING_MISMATCH"):
+        media.main()
+    assert not output.exists()
+    package.write_bytes(canonical_bytes({"strategy": strategy}))
+    media.main()
+    binding, = output.glob("native_financial_binding_*.json")
+    assert binding.stem.endswith(checksum(binding.read_bytes()))
+    assert json.loads(binding.read_bytes())["manifest"]["status"] == "PREPARED_NOT_NATIVE_VERIFIED"
+
+
 def boundary_package(package):
     # Controlled fixture: add a real-shaped boundary record, not evidence of native success.
     changed = copy.deepcopy(package)

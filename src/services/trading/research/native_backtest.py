@@ -1,5 +1,6 @@
 """Read-only admission and reporting for externally qualified MT5 Tester evidence."""
 from decimal import Decimal, localcontext
+import csv
 import json
 import re
 
@@ -150,10 +151,71 @@ def _performance(native, signals, start, end):
             "equity_curve": [{"time_ms": time, "equity": str(equity)} for time, equity in points]}
 
 
-def inspect_native_backtest(root, proposal, signals, *, trusted_receipt_sha256=""):
+def _continuous_diagnostic(root, proposal, signal, receipt, result, raw):
+    # Reuse the producer's checks on the pinned bytes, including native STATE,
+    # ACTION and DEAL reconciliation. Never trust a precomputed roll-up alone.
+    from .data_integration import historical_requests
+    from .native_replay import RELATIVE_PROFILE, normalize_replay, replay_signals, _replay_schedule
+
+    package = _object(root, "native_replay_package", receipt.get("package_sha256"))
+    evidence = _object(root, "native_run_evidence", receipt["run_evidence_sha256"])
+    strategy = package["strategy"]
+    window = signal["evaluation_window"]
+    start, split, end = (int(utc(window[name]).timestamp()) for name in ("start", "split", "end"))
+    requests, missing = historical_requests(proposal)
+    partition = package["partitions"]["CONTINUOUS"]
+    descriptor = strategy["signal_request"]
+    assumptions = cost_readiness(proposal)["assumptions"]
+    bracket = strategy["bracket_contract"]
+    if (missing or len(requests) != 1 or strategy["broker_symbol"] != requests[0].export.broker_symbol
+            or strategy["timeframe"] != requests[0].export.timeframe
+            or strategy["signal_sha256"] != receipt["signal_sha256"]
+            or strategy["policy"]["profile"] != RELATIVE_PROFILE
+            or strategy["policy"]["side"] != "BUY" or bracket["version"] != RELATIVE_PROFILE
+            or bracket["reference"] != "REQUEST_ASK" or bracket["rounding"] != "TICK_HALF_UP"
+            or not _pin(bracket["decimal_source_sha256"]) or not _pin(strategy["expert_sha256"])
+            or not _pin(strategy["tick_source"]["manifest_checksum"]) or not _pin(strategy["tick_source"]["data_checksum"])
+            or strategy["policy"]["cost_assumptions_sha256"] != checksum(canonical_bytes(assumptions))
+            or checksum(canonical_bytes({k: v for k, v in descriptor.items() if k != "request_sha256"})) != descriptor["request_sha256"]
+            or descriptor["request_sha256"] != signal["request_sha256"]
+            or any(canonical_bytes(signal[key]) != canonical_bytes(value) for key, value in descriptor.items())
+            or not start < split < end or (partition["start"], partition["end"]) != (start, end)
+            or canonical_bytes(partition["signals"]) != canonical_bytes(replay_signals(signal, "CONTINUOUS"))
+            or partition["schedule_csv"] != _replay_schedule(strategy, receipt["strategy_sha256"], "CONTINUOUS", partition, assumptions)
+            or strategy["lifecycle"]["OOS"] != "CARRY_OVER_DIAGNOSTIC_NOT_INDEPENDENT"
+            or strategy["lifecycle"]["open_end"] != "OPEN_AT_WINDOW_END_INCONCLUSIVE"
+            or strategy["lifecycle"]["boundary"] != "FIRST_OBSERVED_TICK_AFTER_DUE_SIGNALS"):
+        raise ValueError("BACKTEST_DIAGNOSTIC_SCOPE_MISMATCH")
+    captures = json.loads(raw)
+    expected, payload = normalize_replay(package, {k: v.encode("ascii") for k, v in captures.items()},
+        run_evidence=evidence, trusted_run_evidence_sha256=receipt["run_evidence_sha256"])
+    if raw != payload or canonical_bytes(expected) != canonical_bytes(result):
+        raise ValueError("BACKTEST_DIAGNOSTIC_EVIDENCE_MISMATCH")
+    native = expected["partitions"]["CONTINUOUS"]
+    return {"status": native["status"], "observations": native["signal_partition_counts"],
+            "triggered": {action: sum(row["action"] == action and row["triggered"] is True
+                                     for row in native["signals"]) for action in ("ENTRY", "EXIT")},
+            "closed_positions": len(native["trades"]), "open_at_end": len(native["open_positions"]),
+            "exit_reasons": {reason: sum(row["exit_reason"] == reason for row in native["trades"])
+                             for reason in ("SL", "TP", "RULE")},
+            "boundaries": {name: {"observed_at_ms": state["observed_at_ms"], "side": state["side"],
+                                  "entry_time_ms": state["entry_time_ms"] or None}
+                           for name, state in native["boundary_states"].items()},
+            "post_window": [row["classification"] for row in native["post_window_deals"]],
+            "OOS_disposition": native["OOS_disposition"]}
+
+
+def inspect_native_backtest(root, proposal, signals, *, trusted_receipt_sha256="", reviewed_binding_sha256=""):
     """Only a host-pinned, independently reviewed receipt can admit a result, never UI input."""
+    from .native_replay import financial_binding_pin
+
     report = {"status": "BLOCKED", "research_verdict": "INCONCLUSIVE", "performance": None,
               "native_launch": "UNAVAILABLE", "execution_allowed": False, **readiness(proposal, signals)}
+    selected = financial_binding_pin()
+    if selected or reviewed_binding_sha256:
+        report["blockers"].append("BACKTEST_FINANCIAL_NATIVE_QUALIFICATION_REQUIRED"
+                                  if selected == reviewed_binding_sha256 and _pin(selected)
+                                  else "BACKTEST_FINANCIAL_BINDING_NOT_REVIEWED")
     if not trusted_receipt_sha256:
         report["blockers"] += ["NATIVE_STRATEGY_MAPPING_UNSUPPORTED_BY_PARITY_EA", "NATIVE_REPLAY_PROFILE_NOT_QUALIFIED",
                                "NATIVE_NUMERIC_PARITY_NOT_VERIFIED", "WHOLE_ENVIRONMENT_ISOLATION_NOT_PROVEN",
@@ -181,10 +243,20 @@ def inspect_native_backtest(root, proposal, signals, *, trusted_receipt_sha256="
             raise ValueError("BACKTEST_TRUSTED_RECEIPT_INVALID")
         result = _object(root, "native_tester_result", receipt["result_sha256"])
         mode = result.get("evaluation_mode")
+        continuous = result.get("schema_version") == "r1-native-continuous-replay-result/v1"
+        if any(key in item for item in (result, receipt) for key in ("financial_binding_sha256", "financial_binding", "tester_symbol")):
+            raise ValueError("BACKTEST_FINANCIAL_NATIVE_QUALIFICATION_REQUIRED")
+        if continuous and (mode is None or receipt.get("research_verdict", "INCONCLUSIVE") != "INCONCLUSIVE"
+                           or receipt.get("realized_performance_pass", False) is not False
+                           or receipt.get("financial_certification", False) is not False
+                           or result.get("research_verdict") != "INCONCLUSIVE"
+                           or result.get("realized_performance_pass") is not False):
+            raise ValueError("BACKTEST_DIAGNOSTIC_AUTHORITY_INVALID")
         if mode is not None and (mode != "VERIFIED_SIGNAL_REPLAY_BACKTEST" or receipt.get("evaluation_mode") != mode
                 or not _pin(result.get("run_evidence_sha256")) or result["run_evidence_sha256"] != receipt.get("run_evidence_sha256")):
             raise ValueError("BACKTEST_REPLAY_RECEIPT_MISMATCH")
-        if (result.get("schema_version") != "r1-native-tester-result/v1" or result.get("kind") != "MT5_TESTER_SIMULATION"
+        if ((not continuous and (result.get("schema_version") != "r1-native-tester-result/v1" or "lifecycle" in result))
+                or result.get("kind") != "MT5_TESTER_SIMULATION"
                 or result.get("execution_allowed") is not False or result.get("signal_sha256") != signals["result_sha256"]
                 or result.get("strategy_sha256") != receipt["strategy_sha256"]
                 or result.get("native_report_sha256") != receipt["native_report_sha256"]
@@ -194,10 +266,21 @@ def inspect_native_backtest(root, proposal, signals, *, trusted_receipt_sha256="
                 or result.get("optimization") is not False
                 or type(result.get("tester_build")) is not int or result["tester_build"] <= 0
                 or not isinstance(result.get("currency"), str) or not re.fullmatch(r"[A-Z]{3}", result["currency"])
-                or set(result["partitions"]) != {"IS", "OOS"}):
+                or set(result["partitions"]) != ({"CONTINUOUS"} if continuous else {"IS", "OOS"})):
             raise ValueError("BACKTEST_RESULT_BINDING_MISMATCH")
-        if not _artifact(root, "native_tester_raw", receipt["native_report_sha256"], "bin"):
+        raw = _artifact(root, "native_tester_raw", receipt["native_report_sha256"], "bin")
+        if not raw:
             raise ValueError("BACKTEST_NATIVE_REPORT_EMPTY")
+        if continuous:
+            diagnostic = _continuous_diagnostic(root, proposal, signal, receipt, result, raw)
+            return {**report, "status": "VERIFIED_CONTINUOUS_DIAGNOSTIC", "diagnostic": diagnostic,
+                    "signal_parity": "REPLAY_MATCH_ONLY", "evaluation_mode": mode,
+                    "realized_performance_pass": False, "financial_certification": False,
+                    "tester_build": result["tester_build"],
+                    "provenance": {"receipt_sha256": trusted_receipt_sha256, "revision_id": signal["revision_id"],
+                                   **{key: receipt[key] for key in (*proof_keys, "package_sha256", "run_evidence_sha256",
+                                                                   "signal_sha256", "result_sha256")},
+                                   "evaluation_window": signal["evaluation_window"]}}
         start, split, end = (int(utc(signal["evaluation_window"][name]).timestamp()) for name in ("start", "split", "end"))
         with localcontext() as context:
             context.prec = 64
@@ -214,7 +297,7 @@ def inspect_native_backtest(root, proposal, signals, *, trusted_receipt_sha256="
                                "feature_calculation_sha256": signal["feature_calculation_sha256"],
                                "rules_sha256": signal["rule_contract"]["rules_sha256"],
                                "inputs": signal["inputs"], "evaluation_window": signal["evaluation_window"]}}
-    except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+    except (OSError, KeyError, TypeError, ValueError, ArithmeticError, AttributeError, IndexError, csv.Error, OverflowError) as exc:
         code = str(exc)
         report["blockers"].append(code if re.fullmatch(r"BACKTEST_[A-Z0-9_]+", code) else "BACKTEST_NATIVE_EVIDENCE_UNAVAILABLE_OR_INVALID")
         return report

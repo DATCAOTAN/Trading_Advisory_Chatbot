@@ -1,5 +1,6 @@
 """Synthetic transport/contract fixtures only; no native invocation or receipts."""
 import copy
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -91,13 +92,18 @@ def capture(package, part):
     return replay._csv(rows).encode("ascii")
 
 
-def normalize(package, captures, *, evidence_changes=None):
+def run_evidence(package, captures, evidence_changes=None):
     policy = package["strategy"]["policy"]
     evidence = {"strategy_sha256": package["strategy_sha256"], "tester_binary_sha256": "2" * 64,
         "capture_sha256": {part: checksum(data) for part, data in captures.items()},
         "schedule_sha256": {part: value["schedule_sha256"] for part, value in package["partitions"].items()},
         "tick_dataset_sha256": policy["tick_dataset_sha256"], "cost_assumptions_sha256": policy["cost_assumptions_sha256"],
         "fill_model": "EVERY_TICK_REAL_TICKS", "execution_delay_ms": 0, "optimization": False, **(evidence_changes or {})}
+    return evidence
+
+
+def normalize(package, captures, *, evidence_changes=None):
+    evidence = run_evidence(package, captures, evidence_changes)
     return replay.normalize_replay(package, captures, run_evidence=evidence,
                                    trusted_run_evidence_sha256=checksum(canonical_bytes(evidence)))
 
@@ -274,19 +280,10 @@ def test_relative_native_transport_and_normalization(research, tamper):
         assert Decimal(result["partitions"]["IS"]["trades"][0]["stop_loss"]) == Decimal("3990")
 
 
-@pytest.mark.parametrize("research", ["relative"], indirect=True)
-@pytest.mark.parametrize("open_end", [False, True])
-def test_continuous_replay_carries_position_and_never_invents_a_close(research, open_end):
+def continuous_rows(package, open_end):
     import csv
     import io
-    package = prepare(research, continuous=True)
-    assert set(package["partitions"]) == {"CONTINUOUS"}
-    assert package == prepare(research, continuous=True)
-    with pytest.raises(ValueError, match="LIFECYCLE_UNSUPPORTED"):
-        prepare(research, continuous="false")
     schedule = package["partitions"]["CONTINUOUS"]
-    assert len(schedule["signals"]) == sum(len(rows) for rows in research[4]["result"]["partitions"].values())
-    assert schedule["schedule_csv"].startswith("SIGNAL_REPLAY_V3,")
     rows = list(csv.reader(io.StringIO(capture(package, "CONTINUOUS").decode())))
     entry = schedule["signals"][0]["signal_time"] * 1000 + 1
     for label, boundary in (("IS_BOUNDARY", package["strategy"]["lifecycle"]["split"]), ("WINDOW_END", schedule["end"])):
@@ -304,6 +301,21 @@ def test_continuous_replay_carries_position_and_never_invents_a_close(research, 
                 row[2] = "999"
         rows.insert(-1, ["POST_WINDOW_DEAL", "4", "3", schedule["end"] * 1000 + 1,
                          "1", "0", "end of test", "8"])
+    return rows
+
+
+@pytest.mark.parametrize("research", ["relative"], indirect=True)
+@pytest.mark.parametrize("open_end", [False, True])
+def test_continuous_replay_carries_position_and_never_invents_a_close(research, open_end):
+    package = prepare(research, continuous=True)
+    assert set(package["partitions"]) == {"CONTINUOUS"}
+    assert package == prepare(research, continuous=True)
+    with pytest.raises(ValueError, match="LIFECYCLE_UNSUPPORTED"):
+        prepare(research, continuous="false")
+    schedule = package["partitions"]["CONTINUOUS"]
+    assert len(schedule["signals"]) == sum(len(rows) for rows in research[4]["result"]["partitions"].values())
+    assert schedule["schedule_csv"].startswith("SIGNAL_REPLAY_V3,")
+    rows = continuous_rows(package, open_end)
     captures = {"CONTINUOUS": replay._csv(rows).encode()}
     result, _ = normalize(package, captures)
     native = result["partitions"]["CONTINUOUS"]
@@ -493,6 +505,199 @@ def test_rejects_unbound_or_incomplete_native_capture(research, mutation):
         changes["tick_dataset_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="BACKTEST_REPLAY_"):
         normalize(package, captures, evidence_changes=changes)
+
+
+def binding_fixture(research):
+    root, proposal, record, policy, signals, source = research
+    package = prepare(research)
+    strategy = package["strategy"]
+    first, second = (package["partitions"][part] for part in ("IS", "OOS"))
+    scope = {"start": first["start"], "split": second["start"], "end": second["end"],
+             "ticks": first["ticks"][:-1] + second["ticks"],
+             "signals": replay.replay_signals(signals["result"], "CONTINUOUS")}
+    tick = {"dataset_id": source.folder.name, "manifest_sha256": source.manifest_checksum,
+            "data_sha256": policy["tick_dataset_sha256"]}
+    count = json.loads((source.folder / "manifest.json").read_bytes())["record_count"]
+    common = dict(execution_allowed=False, purpose="CAPTURE_ONLY", financial_certification=False)
+    origin = dict(**common, schema_version="r1-native-capture/v1", custom_symbol="Quotes_A",
+                  capture_sha256=checksum(canonical_bytes(scope)), archive_status="PARTIAL",
+                  signal_request=strategy["signal_request"], tick_source=tick, simulate_orders=False,
+                  signal_sha256=signals["result_sha256"], tick_count=count)
+    comparison = dict(**common, schema_version="r1-native-capture-comparison/v1", byte_comparison="MATCH",
+                      strategy_sha256=checksum(canonical_bytes(origin)), capture_sha256="1"*64,
+                      native_execution_attested=False, tick_matches=len(scope["ticks"]), signal_matches=len(scope["signals"]))
+    profile = dict(schema_version="g4-financial-profile-candidate/v1", symbol="Review_A",
+                   broker_origin=strategy["broker_symbol"], preserved_symbol=origin["custom_symbol"],
+                   source_ticks=count, source_bars=12, source_capture_sha256=comparison["capture_sha256"],
+                   files={"G4FinancialProfile.mq5": "2"*64, "G4FinancialProfilePins.mqh": "3"*64},
+                   status="PREPARED_NOT_NATIVE_VERIFIED", historical_validity="UNKNOWN_CURRENT_SNAPSHOT_ONLY",
+                   execution_allowed=False, profile_creation_authorized=False, tester_run_authorized=False,
+                   snapshot_sha256="4"*64, comparison_sha256=checksum(canonical_bytes(comparison)))
+    return replay.prepare_financial_binding(profile, comparison, origin)
+
+
+def pin_fixture(root, name, value):
+    payload = canonical_bytes(value)
+    _publish(root / "results", payload, prefix=name)
+    return checksum(payload)
+
+
+@pytest.mark.parametrize("case", ["missing", "alias", "broker", "target", "ticks", "strategy", "tamper",
+                                  "untrusted", "scope", "qualified", "manifest", "revision", "window"])
+def test_financial_identity_rejects_conflicts(research, case):
+    root, proposal, record, policy, signals, source = research
+    binding = binding_fixture(research)
+    profile = binding["manifest"]
+    if case == "missing": profile.pop("symbol")
+    if case == "alias": profile["symbol"] = binding["tester_symbol"] = profile["preserved_symbol"]
+    if case == "broker": profile["broker_origin"] = "Another"
+    if case == "target": binding["tester_symbol"] = "Another"
+    if case == "ticks": binding["capture_strategy"]["tick_source"]["dataset_id"] = "other"
+    if case == "scope": binding["capture_strategy"]["signal_sha256"] = "a"*64
+    if case == "revision": binding["capture_strategy"]["signal_request"]["revision_id"] = "stale"
+    if case == "window": binding["capture_strategy"]["capture_sha256"] = "c" * 64
+    if case == "strategy": binding["capture_strategy"]["custom_symbol"] = "Another"
+    if case == "qualified": profile["status"] = "VERIFIED"
+    if case in ("ticks", "scope", "revision", "window"):
+        binding["comparison"]["strategy_sha256"] = checksum(canonical_bytes(binding["capture_strategy"]))
+        profile["comparison_sha256"] = checksum(canonical_bytes(binding["comparison"]))
+    binding["manifest_sha256"] = checksum(canonical_bytes(profile))
+    if case == "manifest": profile["snapshot_sha256"] = "5"*64
+    pin = pin_fixture(root, "native_financial_binding", binding)
+    if case == "tamper": (root / "results" / f"native_financial_binding_{pin}.json").write_bytes(b"{}")
+    selected = dict(policy, financial_binding_sha256=pin)
+    with pytest.raises(ValueError, match="FINANCIAL_BINDING|INTEGRITY"):
+        replay.prepare_replay(root, proposal, record, selected, now=datetime.now(timezone.utc), tick_source=source,
+            reviewed_policy_sha256=checksum(canonical_bytes(selected)), trusted_binding_sha256="" if case=="untrusted" else pin)
+
+
+def test_host_binding_review_preparation_and_stale_selection(app, research, monkeypatch):
+    from scripts.test_historical_signals import signal_page
+
+    subject, db, _ = app
+    root, proposal, _, policy, _, source = research
+    key = subject.inspect_goal_research("A")["key"]
+    revision = proposal.head.revision_id
+    binding = binding_fixture(research)
+    pin = pin_fixture(root, "native_financial_binding", binding)
+    fields = {k:str(v) for k,v in policy.items() if k not in {"profile","side","signal_sha256","cost_assumptions_sha256",
+                                                              "tick_dataset_sha256","deviation_points"}}
+    db.docs["A"]["research_proposals"][key]["pilot_review"] = {
+        "draft": {"revision_id": revision}, "imported_revision_id": revision, "symbol_metadata": {},
+        "fixed_profile": {}, "bar_source": {"manifest_sha256": "a" * 64},
+        "missing_review":{"policy":list(fields)}, "tick_source":binding["capture_strategy"]["tick_source"],
+        "specification_sha256":checksum(canonical_bytes(proposal.head.content.development.model_dump(
+            mode="json", exclude={"transaction_costs"})))}
+    env = "RESEARCH_NATIVE_FINANCIAL_BINDING_SHA256"
+    monkeypatch.setenv(env, pin)
+    assert subject.inspect_goal_financial_binding("A", key, revision)["tester_symbol"] == "Review_A"
+    page = signal_page(subject, db)
+    assert not page.exception
+    assert any("Review_A" in str(item.value) for item in page.json)
+    assert any("preparation only" in item.value for item in page.warning)
+    with pytest.raises(ValueError, match="NOT_REVIEWED"):
+        subject.review_goal_replay_policy("A",key,revision,fields,tick_approved=True,policy_approved=True)
+    subject.review_goal_replay_policy("A",key,revision,fields,tick_approved=True,policy_approved=True,expected_binding_sha256=pin)
+    filename = subject.prepare_goal_native_replay("A", key, revision)
+    package = json.loads((root/"results"/filename).read_bytes())
+    strategy = package["strategy"]
+    assert strategy["broker_symbol"] == binding["manifest"]["broker_origin"] != strategy["tester_symbol"]
+    assert strategy["schema_version"].endswith("/v3") and strategy["execution_allowed"] is False
+    assert strategy["financial_binding"]["qualification"] == "PREPARED_NOT_NATIVE_VERIFIED"
+    for part in package["partitions"].values():
+        assert "Symbol=Review_A\n" in part["tester_ini"] and part["schedule_csv"].split(",")[3] == "Review_A"
+    captures = {part:capture(package,part) for part in package["partitions"]}
+    with pytest.raises(ValueError, match="BINDING_MISMATCH"):
+        normalize(package,captures)
+    with pytest.raises(ValueError, match="QUALIFICATION_REQUIRED"):
+        normalize(package,captures,evidence_changes={"financial_binding_sha256":pin,"tester_symbol":"Review_A"})
+    for new_pin in ("","f"*64):
+        monkeypatch.setenv(env,new_pin)
+        with pytest.raises(ValueError, match="NOT_REVIEWED"):
+            subject.prepare_goal_native_replay("A",key,revision)
+    monkeypatch.delenv(env)
+    with pytest.raises(ValueError, match="NOT_REVIEWED"):
+        subject.review_goal_replay_policy("A", key, revision, fields, tick_approved=True, policy_approved=True)
+
+
+def diagnostic_fixture(research, open_end=True):
+    # Synthetic files live only under pytest's isolated data root.
+    root = research[0]
+    package = prepare(research, continuous=True)
+    captures = {"CONTINUOUS": replay._csv(continuous_rows(package, open_end)).encode()}
+    result, raw = normalize(package, captures)
+    replay.publish_replay_package(root, package)
+    replay.publish_replay_result(root, result, raw, run_evidence=run_evidence(package, captures))
+    receipt = {key: result[key] for key in ("strategy_sha256", "signal_sha256", "tester_binary_sha256",
+               "native_report_sha256", "run_evidence_sha256", "evaluation_mode")}
+    receipt.update(schema_version="r1-native-tester-receipt/v1", result_sha256=checksum(canonical_bytes(result)),
+                   package_sha256=checksum(canonical_bytes(package)), execution_allowed=False,
+                   isolation="VERIFIED", numeric_parity="VERIFIED", strategy_mapping="VERIFIED", run_approval="EXPLICIT",
+                   isolation_evidence_sha256="d"*64, numeric_parity_evidence_sha256="e"*64, run_approval_sha256="f"*64)
+    return receipt, result
+
+
+@pytest.mark.parametrize("research", ["relative"], indirect=True)
+@pytest.mark.parametrize("open_end", [False, True])
+def test_continuous_diagnostic_report_and_ui(app, research, monkeypatch, open_end):
+    from scripts.test_historical_signals import signal_page
+    subject, db, _ = app
+    root, proposal, _, _, signals, _ = research
+    receipt, result = diagnostic_fixture(research, open_end)
+    pin = pin_fixture(root, "native_tester_receipt", receipt)
+    report = inspect_native_backtest(root, proposal, signals, trusted_receipt_sha256=pin)
+    assert report["status"] == "VERIFIED_CONTINUOUS_DIAGNOSTIC", report
+    assert report["research_verdict"] == "INCONCLUSIVE" and report["performance"] is None
+    assert not any(report[k] for k in ("financial_certification", "realized_performance_pass", "execution_allowed"))
+    facts = report["diagnostic"]
+    assert facts["boundaries"]["IS_BOUNDARY"]["side"] == "BUY"
+    assert facts["exit_reasons"]["TP"] == int(not open_end)
+    assert facts["open_at_end"] == int(open_end)
+    assert facts["post_window"] == (["TEST_END_LIQUIDATION"] if open_end else [])
+    monkeypatch.setenv("RESEARCH_NATIVE_TESTER_RECEIPT_SHA256", pin)
+    page = signal_page(subject, db)
+    assert not page.exception
+    assert any("VERIFIED_CONTINUOUS_DIAGNOSTIC" in item.value for item in page.text)
+    assert any("not independent" in item.value for item in page.warning)
+    assert not any("net_pnl" in str(item.value) for item in page.json)
+    monkeypatch.setenv("RESEARCH_NATIVE_FINANCIAL_BINDING_SHA256", "e" * 64)
+    page.run()
+    assert any("BACKTEST_FINANCIAL_BINDING_NOT_REVIEWED" in item.value for item in page.warning)
+    assert not any("VERIFIED_CONTINUOUS_DIAGNOSTIC" in item.value for item in page.text)
+    monkeypatch.delenv("RESEARCH_NATIVE_FINANCIAL_BINDING_SHA256")
+    monkeypatch.delenv("RESEARCH_NATIVE_TESTER_RECEIPT_SHA256")
+    page.run()
+    assert not any("VERIFIED_CONTINUOUS_DIAGNOSTIC" in item.value for item in page.text)
+
+
+@pytest.mark.parametrize("research", ["relative"], indirect=True)
+@pytest.mark.parametrize("case", ["receipt","schema","partition","verdict","realized","permission","binding",
+                                  "raw","result","package","run","approval","binary","isolation","state","post","trade"])
+def test_continuous_diagnostic_rejects_invalid_evidence(research, case):
+    root, proposal, _, _, signals, _ = research
+    receipt, result = diagnostic_fixture(research)
+    native = result["partitions"]["CONTINUOUS"]
+    if case == "schema": result["schema_version"] = "r1-native-tester-result/v1"
+    if case == "partition": result["partitions"] = {"IS":native}
+    if case == "verdict": result["research_verdict"] = "ACCEPT"
+    if case == "realized": result["realized_performance_pass"] = True
+    if case == "permission": result["execution_allowed"] = True
+    if case == "binding": receipt["financial_binding_sha256"] = "c"*64
+    if case == "state": native["boundary_states"]["WINDOW_END"]["position"] = "0"
+    if case == "post": native["post_window_deals"][0]["classification"] = "RULE"
+    if case == "trade": native["open_positions"][0]["net_profit"] = "10"
+    if case == "package": receipt.pop("package_sha256")
+    if case == "run": receipt["run_evidence_sha256"] = result["run_evidence_sha256"] = "b"*64
+    if case == "binary": receipt["tester_binary_sha256"] = "c"*64
+    if case == "approval": receipt["run_approval"] = "IMPLICIT"
+    if case == "isolation": receipt["isolation"] = "UNKNOWN"
+    receipt["result_sha256"] = pin_fixture(root, "native_tester_result", result)
+    if case == "raw": next((root/"results").glob("native_tester_raw_*")).write_bytes(b"changed")
+    if case == "result": next((root/"results").glob("native_tester_result_*")).write_bytes(b"{}")
+    pin = "" if case=="receipt" else pin_fixture(root, "native_tester_receipt", receipt)
+    report = inspect_native_backtest(root, proposal, signals, trusted_receipt_sha256=pin)
+    assert report["status"] == "BLOCKED" and report["blockers"]
+    assert report["performance"] is None and not report.get("diagnostic")
 
 
 def test_archived_real_16_half_tick_regression_math_not_native_execution():
