@@ -3910,3 +3910,27 @@ Guest probe safety evidence is not permission to run generated code, and does no
   No native attempt. Missing private capture inputs and historical clock, cost and
   contract evidence remain blockers. Next: obtain the original Service failure
   lines before changing any financial expectation or attempting another run.
+
+### G4 replay contract consistency and relative workflow (2026-12-17)
+
+- The relative replay normalizer reconciles schedule identity, time bounds,
+  lifecycle split and relative contract metadata. META.point must equal the
+  pinned relative point as a Decimal before spread/slippage are derived.
+  Legacy absolute V2 has no independently pinned point; its old check remains.
+- Synthetic dedicated V3 Continuous + Relative produces a consistent
+  preparation-only package. A real staged pilot can reach research bracket
+  approval and bind the reviewed target, but has no transition to qualified
+  FULL_BACKTEST. The persisted scenario is retained. Native historical
+  clock/rollover and supported swap treatment or proof of no exposure across
+  rollover are not established. V3 normalization/admission stay blocked.
+- Binding needs the pinned candidate manifest, comparison and original
+  alias-bound strategy (not the whole capture bundle). The original comparison
+  identifies the exact strategy digest; a schedule/ISO with only that digest
+  cannot recreate it. Dedicated preparation needs the original 63,156-tick
+  dataset ID, manifest and data bytes plus the matching approved signal scope.
+  If retained, the original import ISO may recover source_ticks.jsonl, not the
+  original dataset manifest. Raw CAPTURE CSV is for redoing CAPTURE comparison;
+  raw replay evidence and an independent receipt are separate.
+- FOCUSED_PASS on Windows: 269 replay/neighbor tests and 17 selected import
+  tests. No MT5 or pinned native change. Next native action is recovery of the
+  original Experts failure block and pins, not a Service rerun.

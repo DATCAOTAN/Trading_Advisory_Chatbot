@@ -608,26 +608,54 @@ def prepare_replay(root, proposal, record, policy, *, reviewed_policy_sha256, no
     return {"strategy": strategy, "strategy_sha256": strategy_pin, "partitions": partitions}
 
 
-def _replay_schedule(strategy, strategy_pin, part, partition, assumptions):
+_RELATIVE_SCHEDULE_CONTRACT = ("trade_tick_size", "point", "trade_stops_level",
+                               "volume_min", "volume_max", "volume_step", "trade_tick_value")
+
+
+def _schedule_header(strategy, strategy_pin, part, partition):
     policy = strategy["policy"]
     tester_symbol = strategy.get("tester_symbol", strategy["broker_symbol"])
     relative = policy["profile"] == RELATIVE_PROFILE
     continuous = part == "CONTINUOUS"
     brackets = ("stop_distance", "target_distance") if relative else ("stop_loss", "take_profit")
     rows = partition["signals"]
-    header = ["SIGNAL_REPLAY_V3" if continuous else "SIGNAL_REPLAY_V2" if relative else "SIGNAL_REPLAY_V1", strategy_pin, part, tester_symbol,
+    return ["SIGNAL_REPLAY_V3" if continuous else "SIGNAL_REPLAY_V2" if relative else "SIGNAL_REPLAY_V1", strategy_pin, part, tester_symbol,
               timeframe_duration_seconds(strategy["timeframe"]), partition["start"], partition["end"], policy["server_utc_offset_seconds"],
               policy["side"], *[policy[k] for k in ("volume", *brackets, "risk_cap",
               "max_signal_delay_ms", "currency", "deviation_points", "risk_fraction")], len(rows)]
-    if relative:
+
+
+def _replay_schedule(strategy, strategy_pin, part, partition, assumptions):
+    header = _schedule_header(strategy, strategy_pin, part, partition)
+    if strategy["policy"]["profile"] == RELATIVE_PROFILE:
         contract = strategy["bracket_contract"]["contract"]
-        header.extend([contract[name] for name in ("trade_tick_size", "point", "trade_stops_level",
-            "volume_min", "volume_max", "volume_step", "trade_tick_value")])
+        header.extend(contract[name] for name in _RELATIVE_SCHEDULE_CONTRACT)
         header.extend([str(assumptions[name]["value"]) for name in ("commission", "slippage")])
-    if continuous:
+    if part == "CONTINUOUS":
         header.append(strategy["lifecycle"]["split"])
     return _csv([header, *[(row["signal_time"], index, row["action"], int(row["triggered"]))
-                               for index, row in enumerate(rows)], ["END"]])
+                               for index, row in enumerate(partition["signals"])], ["END"]])
+
+
+def _validate_schedule_header(header, strategy, pin, part, partition):
+    expected = [str(value) for value in _schedule_header(strategy, pin, part, partition)]
+    if header[:len(expected)] != expected:
+        raise ValueError("BACKTEST_REPLAY_SCHEDULE_MISMATCH")
+    tail = header[len(expected):]
+    if strategy["policy"]["profile"] == RELATIVE_PROFILE:
+        count = len(_RELATIVE_SCHEDULE_CONTRACT)
+        contract = strategy.get("bracket_contract", {}).get("contract")
+        if contract is None or len(tail) < count + 2 or any(
+            _number(value) != _number(str(contract.get(name)))
+            for name, value in zip(_RELATIVE_SCHEDULE_CONTRACT, tail)
+        ):
+            raise ValueError("BACKTEST_REPLAY_SCHEDULE_CONTRACT_MISMATCH")
+        if any(_number(value) < 0 for value in tail[count:count + 2]):
+            raise ValueError("BACKTEST_REPLAY_SCHEDULE_MISMATCH")
+        tail = tail[count + 2:]
+    expected_tail = [str(strategy["lifecycle"]["split"])] if part == "CONTINUOUS" else []
+    if tail != expected_tail:
+        raise ValueError("BACKTEST_REPLAY_SCHEDULE_MISMATCH")
 
 
 def publish_replay_package(root, package):
@@ -650,6 +678,10 @@ def _partition(text, part, strategy_pin, expected, policy, contract=None, lifecy
     build, point = int(rows[0][3]), _number(rows[0][5])
     if point <= 0:
         raise ValueError("BACKTEST_REPLAY_POINT_INVALID")
+    # SignalReplay writes the native point at price digits. Decimal equality
+    # accepts trailing zeros, but never a different point or a float tolerance.
+    if contract is not None and "point" in contract and point != _contract_number(contract, "point"):
+        raise ValueError("BACKTEST_REPLAY_POINT_CONTRACT_MISMATCH")
     seen, actions, taken, positions, equity, brackets = [], {}, set(), {}, [], {}
     ticks = expected["ticks"]
     tick_times = [item[0] for item in ticks]
@@ -929,6 +961,7 @@ def normalize_replay(package, captures, *, run_evidence, trusted_run_evidence_sh
                 or checksum(partition["schedule_csv"].encode("ascii")) != partition["schedule_sha256"]
                 or run_evidence.get("schedule_sha256", {}).get(part) != partition["schedule_sha256"]):
             raise ValueError("BACKTEST_REPLAY_SCHEDULE_MISMATCH")
+        _validate_schedule_header(schedule[0], strategy, pin, part, partition)
         data = captures[part]
         if not isinstance(data, bytes) or len(data) > 12 * 1024 * 1024 or checksum(data) != capture_sha256[part]:
             raise ValueError("BACKTEST_REPLAY_CAPTURE_CHECKSUM_MISMATCH")

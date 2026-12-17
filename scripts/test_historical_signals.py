@@ -249,7 +249,7 @@ def test_stale_foreign_concurrent_deleted_and_running_claims(app, tmp_path, monk
         subject.evaluate_goal_research_signals("A", *args, approved=True)
 
 
-def signal_page(subject, db):
+def signal_page(subject, db, session_id="A"):
     from streamlit.testing.v1 import AppTest
     page = AppTest.from_string('''
 import streamlit as st
@@ -257,8 +257,8 @@ from src.ui.tab_chatbot import _render_goal_research
 _render_goal_research(st.session_state.subject)
 ''')
     page.session_state.subject = subject
-    page.session_state.current_session_id = "A"
-    page.session_state.messages = copy.deepcopy(db.docs["A"]["messages"])
+    page.session_state.current_session_id = session_id
+    page.session_state.messages = copy.deepcopy(db.docs[session_id]["messages"])
     page.run()
     return page
 

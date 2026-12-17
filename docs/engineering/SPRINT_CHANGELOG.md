@@ -3688,3 +3688,28 @@ Verification: `FOCUSED_PASS` / `NATIVE_RUNTIME_ACCEPTANCE_PENDING`
   No changes to pinned native code, trading authority or production services.
 - Financial Profile remains blocked before creation; exact failing predicate
   unknown. No native readiness or FULL_BACKTEST result inferred.
+
+## 2026-12-17 - G4 replay contract consistency and relative workflow
+
+- Reject positive but incorrect META.point against the pinned relative
+  contract in shared partitioned and continuous normalization. Compare
+  decimal values without tolerance. Validate schedule header against the
+  reviewed package, including linked contract numbers and continuous split.
+- Explicit missing-scenario and specification errors in bracket revision;
+  Streamlit hides an unavailable replay control for a staged scenario.
+  Preserved costs, rollover, CAPTURE_ONLY, and native qualification gates.
+- Synthetic V3 continuous-relative preparation keeps broker, capture alias and
+  Tester target separate. Goal-Driven/AppTest proves the staged operator path
+  reaches the rollover blocker without deleting the draft or admitting a run.
+- FOCUSED_PASS, Windows project venv, from the G4 checkpoint:
+  - python.exe -B -m pytest -p no:cacheprovider -q scripts/test_native_replay.py
+    scripts/test_native_backtest.py scripts/test_goal_research_workflow.py
+    scripts/test_goal_historical_data_integration.py scripts/test_historical_features.py
+    scripts/test_historical_signals.py scripts/test_g4_capture_lifecycle_check.py
+    --tb=short --show-capture=no: 269 passed.
+  - python.exe -B -m pytest -p no:cacheprovider -q scripts/test_g4_import_media.py
+    -k 'candidate_pins or candidate_cli_links or capture_alias_binding'
+    --tb=short --show-capture=no: 17 passed, 120 deselected.
+- No native evidence acquired or fabricated; no change to pinned MQL5.
+  Real financial replay remains pending original HOST inputs and independent
+  historical/native qualification.

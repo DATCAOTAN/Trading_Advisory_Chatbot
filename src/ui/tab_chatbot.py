@@ -816,6 +816,7 @@ def _render_goal_signal_rules(orchestrator, session_id, key, proposal):
 
 def _render_goal_research_signals(orchestrator, session_id, key, proposal):
     from datetime import datetime, timezone
+    from src.services.trading.research.native_replay import RELATIVE_PROFILE
 
     revision_id = proposal.head.revision_id
     view = orchestrator.inspect_goal_research_signals(session_id)
@@ -852,10 +853,12 @@ def _render_goal_research_signals(orchestrator, session_id, key, proposal):
     reviewed = pilot.get("pilot_policy_review") or {}
     _render_native_backtest(proposal, view, reviewed.get("financial_binding_sha256", ""))
     if view["status"] == "PASS" and reviewed:
-        if st.button("Prepare approved native replay package", key=f"pilot_prepare_{key}_{revision_id}"):
+        if pilot.get("pilot_scenario_draft"):
+            st.warning("BACKTEST_REPLAY_ROLLOVER_OR_SWAP_MODEL_UNVERIFIED")
+        elif st.button("Prepare approved native replay package", key=f"pilot_prepare_{key}_{revision_id}"):
             try:
                 st.text(orchestrator.prepare_goal_native_replay(session_id, key, revision_id,
-                    continuous=bool(pilot.get("pilot_bracket_revisions"))))
+                    continuous=reviewed.get("fields", {}).get("profile") == RELATIVE_PROFILE))
             except (ValueError, OSError) as exc:
                 st.warning(str(exc) if re.fullmatch(r"BACKTEST_[A-Z0-9_]+", str(exc)) else "REPLAY_PREPARATION_BLOCKED")
 

@@ -631,6 +631,13 @@ class RAGOrchestrator:
         proposal, review = view["proposal"], view["pilot_review"]
         if not proposal or proposal.head.revision_id != revision_id or not review:
             raise ValueError("RESEARCH_REVISION_CONFLICT")
+        draft = record.get("pilot_scenario_draft")
+        if not draft:
+            raise ValueError("BACKTEST_REPLAY_SCENARIO_DRAFT_REQUIRED")
+        specification = proposal.head.content.development
+        if not specification or checksum(canonical_bytes(specification.model_dump(
+                mode="json", exclude={"transaction_costs"}))) != review["specification_sha256"]:
+            raise ValueError("RESEARCH_REPLAY_DRAFT_SPECIFICATION_MISMATCH")
         signals = self.inspect_goal_research_signals(session_id)
         if signals["status"] != "PASS":
             raise ValueError("BACKTEST_APPROVED_SIGNALS_REQUIRED")
@@ -645,12 +652,12 @@ class RAGOrchestrator:
         manifest, quotes = inspect_replay_tick_archive(dataset_folder(root, tick["dataset_id"]), request.export,
             manifest_sha256=tick["manifest_sha256"], data_sha256=tick["data_sha256"],
             start=int(utc(request.start).timestamp()), end=int(utc(request.end).timestamp()), now=datetime.now(timezone.utc))
-        original = {"profile": PROFILE, **record["pilot_scenario_draft"]["preview"]["fields"]}
+        original = {"profile": PROFILE, **draft["preview"]["fields"]}
         calibration = calibrate_relative_bracket(signals["result"], quotes, original, manifest["contract"],
                                                  is_end=int(utc(request.split).timestamp()))
         policy = {name: value for name, value in original.items() if name not in {"profile", "stop_loss", "take_profit"}}
         policy.update({name: calibration[name] for name in ("profile", "stop_distance", "target_distance")})
-        scenario = record["pilot_scenario_draft"]["assumptions"]
+        scenario = draft["assumptions"]
         buffer, cost = _scenario_cost(manifest["contract"], policy["volume"],
                                       scenario["commission_per_lot_round_trip"], scenario["slippage_points"])
         times, checks = [row[0] for row in quotes], []

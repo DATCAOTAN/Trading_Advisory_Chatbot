@@ -23,11 +23,26 @@ from src.services.trading.research.proposal import ResearchContent, ResearchProp
 
 @pytest.fixture
 def research(app, tmp_path, monkeypatch, request):
-    relative = getattr(request, "param", None) == "relative"
+    variant = getattr(request, "param", None)
+    relative = variant in {"relative", "relative_workflow"}
+    entry = rule()
+    if variant == "relative_workflow":
+        from scripts import test_goal_historical_data_integration as offline_history
+
+        original_bars = offline_history.bars
+
+        def bounded_entry_bars(count, start):
+            rows = original_bars(count, start)
+            for index, row in enumerate(rows):
+                row["close"] = 4001.0 if 12 <= index < 20 else 4000.0
+            return rows
+
+        monkeypatch.setattr(offline_history, "bars", bounded_entry_bars)
+        entry = rule(constants=[4000.5])
     costs = [{"name": name, "value": 0, "unit": unit, "definition": "Explicit fixture assumption only."}
              for name, unit in (("spread", "broker points"), ("commission", "USD/lot round-trip"),
                                 ("swap", "USD/trade"), ("slippage", "broker points/execution"))]
-    subject, _, _ = configured(app, tmp_path, monkeypatch, signal_rules=[rule()], confirmed=True,
+    subject, _, _ = configured(app, tmp_path, monkeypatch, signal_rules=[entry], confirmed=True,
                                costs=getattr(request, "param", None) != "capture",
                                specification_updates={"reentry": []}, transaction_costs=costs if relative else None)
     compute(subject, approved=True)
@@ -340,6 +355,54 @@ def test_continuous_replay_carries_position_and_never_invents_a_close(research, 
             normalize(package, {"CONTINUOUS": replay._csv(damaged).encode()})
 
 
+@pytest.mark.parametrize("continuous", [False, True])
+@pytest.mark.parametrize("research", ["relative"], indirect=True)
+def test_point_matches_pinned_contract_in_both_replay_modes(research, continuous):
+    package = prepare(research, continuous=continuous)
+    part = "CONTINUOUS" if continuous else "IS"
+    captures = {part: replay._csv(continuous_rows(package, False)).encode()} if continuous else {
+        name: capture(package, name) for name in package["partitions"]}
+    original = captures[part]
+    normalize(package, captures)
+    meta, rest = original.split(b"\n", 1)
+    fields = meta.rstrip(b"\r").split(b",")
+    for point, reason in [
+        (b"0.010000000000", None),
+        (b"0.010000000001", "POINT_CONTRACT_MISMATCH"),
+        (b"0.1", "POINT_CONTRACT_MISMATCH"),
+        (b"0", "POINT_INVALID"), (b"-0.01", "POINT_INVALID"),
+        (b"", "NUMBER_UNAVAILABLE_OR_INVALID"), (b"NaN", "NUMBER_UNAVAILABLE_OR_INVALID"),
+        (b"Infinity", "NUMBER_UNAVAILABLE_OR_INVALID"),
+    ]:
+        captures[part] = b",".join([*fields[:5], point, *fields[6:]]) + b"\n" + rest
+        if reason:
+            with pytest.raises(ValueError, match=reason):
+                normalize(package, captures)
+        else:
+            normalize(package, captures)
+    captures[part] = b",".join([*fields[:5], *fields[6:]]) + b"\n" + rest
+    with pytest.raises(ValueError, match="CAPTURE_INCOMPLETE"):
+        normalize(package, captures)
+    captures[part] = original
+    partition = package["partitions"][part]
+    header, remainder = partition["schedule_csv"].split("\n", 1)
+    columns = header.split(",")
+    for index, value, reason in [
+        (19, "0.0100", None), (19, "0.1", "SCHEDULE_CONTRACT_MISMATCH"),
+        (18, "0.02", "SCHEDULE_CONTRACT_MISMATCH"), (20, "1", "SCHEDULE_CONTRACT_MISMATCH"),
+        (4, "300", "SCHEDULE_MISMATCH"),
+    ] + ([(-1, "1", "SCHEDULE_MISMATCH")] if continuous else []):
+        changed = columns.copy()
+        changed[index] = value
+        partition["schedule_csv"] = ",".join(changed) + "\n" + remainder
+        partition["schedule_sha256"] = checksum(partition["schedule_csv"].encode())
+        if reason:
+            with pytest.raises(ValueError, match=reason):
+                normalize(package, captures)
+        else:
+            normalize(package, captures)
+
+
 @pytest.mark.parametrize("mutation", ["extra", "wrong_signal", "risk", "clock", "bracket", "approval", "costs"])
 def test_rejects_unreviewed_or_unsupported_policy(research, mutation):
     policy = dict(research[3])
@@ -400,8 +463,7 @@ def test_tick_inspection_preserves_partial_and_does_not_approve(research):
                               reviewed_policy_sha256=checksum(canonical_bytes(policy)))
 
 
-def test_stage_pilot_once_preserves_rules_and_grants_no_approvals(app, research):
-    subject, db, _ = app
+def stage_pilot_in_separate_chat(subject, research):
     root, source_proposal, record, policy, _, tick_source = research
     _, _, _, plan, scope, key, _ = subject._goal_research_context("B")
     content = ResearchContent.model_validate({
@@ -419,15 +481,23 @@ def test_stage_pilot_once_preserves_rules_and_grants_no_approvals(app, research)
               "bar_source": {name: bar[name] for name in ("dataset_id", "manifest_sha256", "data_sha256")},
               "tick_source": {"dataset_id": tick_source.folder.name, "manifest_sha256": tick_source.manifest_checksum,
                               "data_sha256": policy["tick_dataset_sha256"], "status": "PARTIAL"},
-              "symbol_metadata": {}, "fixed_profile": {}, "missing_review": {"policy": []}}
+              "symbol_metadata": {}, "fixed_profile": {}, "missing_review": {"policy": [
+                  "volume", "stop_loss", "take_profit", "risk_cap", "risk_fraction", "initial_deposit", "currency",
+                  "leverage", "server_utc_offset_seconds", "max_signal_delay_ms"]}}
     payload = canonical_bytes(packet)
     _publish(folder, payload, prefix="g4_pilot_review")
-    other = copy.deepcopy(db.docs["A"])
     result = subject.stage_goal_replay_draft("B", key, checksum(payload))
+    assert result == subject.stage_goal_replay_draft("B", key, checksum(payload))
+    return draft, scope, key, packet, result
+
+
+def test_stage_pilot_once_preserves_rules_and_grants_no_approvals(app, research):
+    subject, db, _ = app
+    other = copy.deepcopy(db.docs["A"])
+    draft, scope, key, _, result = stage_pilot_in_separate_chat(subject, research)
     proposal = result["proposal"]
     assert proposal.head.content == draft.head.content and proposal.scope == scope
     assert proposal.head.revision_id != draft.head.revision_id and not proposal.reviews
-    assert result == subject.stage_goal_replay_draft("B", key, checksum(payload))
     assert subject.inspect_goal_historical_data("B")["requests"][0]["approval"] == "NOT_APPROVED"
     staged = subject._goal_research_context("B")[6]
     assert not {"feature_run", "signal_run", "signal_rules_review", "pilot_policy_review"} & staged.keys()
@@ -436,6 +506,70 @@ def test_stage_pilot_once_preserves_rules_and_grants_no_approvals(app, research)
     with pytest.raises(ValueError, match="POLICY_NOT_REVIEWED"):
         subject.prepare_goal_native_replay("B", key, proposal.head.revision_id)
     assert db.docs["A"] == other
+
+
+@pytest.mark.parametrize("research", ["relative_workflow"], indirect=True)
+def test_public_relative_bracket_workflow_preserves_rollover_blocker(app, research, monkeypatch):
+    from scripts.test_historical_signals import signal_page
+
+    subject, db, _ = app
+    _, _, key, packet, view = stage_pilot_in_separate_chat(subject, research)
+    session = "B"
+    proposal = view["proposal"]
+    current = lambda: subject.inspect_goal_research(session)["proposal"].head.revision_id
+    with pytest.raises(ValueError, match="SCENARIO_DRAFT_REQUIRED"):
+        subject.revise_goal_replay_bracket(session, key, current(), delegated_by_operator=True)
+    development = proposal.head.content.development.model_dump(mode="json")
+    for cost in development["transaction_costs"]:
+        cost["definition"] = "Operator-confirmed synthetic fixture assumption only."
+    subject.develop_goal_research(session, key, current(), development_json=json.dumps(development),
+                                  confirmed_signal_rules=True)
+    source = subject.inspect_goal_historical_data(session)["requests"][0]
+    subject.approve_goal_history(session, key, current(), source["request_id"], source["manifest_sha256"])
+    subject.review_goal_research(session, key, current())
+    request_id = subject.inspect_goal_historical_data(session)["requests"][0]["request_id"]
+    subject.prepare_goal_evaluation_input(session, key, current(), request_id)
+    feature = subject.inspect_goal_research_features(session)["request"]
+    subject.compute_goal_research_features(session, key, current(), feature["request_sha256"], approved=True)
+    signal = subject.inspect_goal_research_signals(session)["request"]
+    subject.evaluate_goal_research_signals(session, key, current(), signal["request_sha256"], approved=True)
+    signals = subject.inspect_goal_research_signals(session)
+    assert signals["status"] == "PASS"
+    proposal = subject.inspect_goal_research(session)["proposal"]
+    root, _, _, pilot_policy, _, source = research
+    policy = dict(pilot_policy, signal_sha256=signals["result_sha256"],
+                  cost_assumptions_sha256=checksum(canonical_bytes(cost_readiness(proposal)["assumptions"])))
+    binding = binding_fixture((root, proposal, subject._goal_research_context(session)[6], policy, signals,
+                               ApprovedHistoricalSource(source.folder, source.manifest_checksum, proposal.scope)))
+    pin = pin_fixture(root, "native_financial_binding", binding)
+    monkeypatch.setenv("RESEARCH_NATIVE_FINANCIAL_BINDING_SHA256", pin)
+    assert subject.inspect_goal_financial_binding(session, key, current())["tester_symbol"] == "Review_A"
+    names = packet["missing_review"]["policy"]
+    scenario_fields = {name: research[3][name] for name in names if name not in ("stop_loss", "take_profit")}
+    scenario_fields.update(stop_loss="3990", take_profit="4010")
+    scenario = {"fields": scenario_fields, "commission_per_lot_round_trip": "0", "slippage_points": "0",
+                "cost_drafts": cost_readiness(proposal)["assumptions"]}
+    revision = current()
+    draft = subject.stage_goal_replay_scenario(session, key, revision, scenario)
+    with pytest.raises(ValueError, match="REVISION_CONFLICT"):
+        subject.revise_goal_replay_bracket(session, key, "stale", delegated_by_operator=True)
+    with pytest.raises(ValueError, match="SCENARIO_ALREADY_FROZEN"):
+        subject.stage_goal_replay_scenario(session, key, revision, {**scenario, "slippage_points": "1"})
+    subject.review_goal_replay_policy(session, key, revision, {}, tick_approved=True, policy_approved=False, source_only=True)
+    view = subject.revise_goal_replay_bracket(session, key, revision, delegated_by_operator=True)
+    bracket = view["pilot_bracket_revisions"][-1]
+    assert bracket["decision"] == "APPROVED_RESEARCH_BRACKET_ONLY"
+    fields = {name: str(value) for name, value in bracket["policy"].items() if name != "side"}
+    subject.review_goal_replay_policy(session, key, revision, fields, tick_approved=True, policy_approved=True,
+                                     expected_binding_sha256=pin)
+    assert subject.inspect_goal_research(session)["pilot_policy_review"]["financial_binding_sha256"] == pin
+    with pytest.raises(ValueError, match="ROLLOVER_OR_SWAP_MODEL_UNVERIFIED"):
+        subject.prepare_goal_native_replay(session, key, revision, continuous=True)
+    assert subject.inspect_goal_research(session)["pilot_scenario_draft"] == draft
+    page = signal_page(subject, db, session)
+    assert not page.exception
+    assert any("ROLLOVER_OR_SWAP_MODEL_UNVERIFIED" in item.value for item in page.warning)
+    assert not any(button.label == "Prepare approved native replay package" for button in page.button)
 
 
 @pytest.mark.parametrize("source_only", [False, True])
@@ -618,6 +752,41 @@ def test_host_binding_review_preparation_and_stale_selection(app, research, monk
     monkeypatch.delenv(env)
     with pytest.raises(ValueError, match="NOT_REVIEWED"):
         subject.review_goal_replay_policy("A", key, revision, fields, tick_approved=True, policy_approved=True)
+
+
+@pytest.mark.parametrize("research", ["relative"], indirect=True)
+def test_v3_continuous_relative_prepares_but_does_not_qualify(research, monkeypatch):
+    root, proposal, record, policy, signals, source = research
+    binding = binding_fixture(research)
+    pin = pin_fixture(root, "native_financial_binding", binding)
+    selected = dict(policy, financial_binding_sha256=pin)
+    options = dict(now=datetime.now(timezone.utc), tick_source=source, continuous=True,
+                   reviewed_policy_sha256=checksum(canonical_bytes(selected)), trusted_binding_sha256=pin)
+    package = replay.prepare_replay(root, proposal, record, selected, **options)
+    strategy = package["strategy"]
+    assert strategy["schema_version"] == "r1-native-replay-strategy/v3"
+    assert strategy["policy"]["profile"] == replay.RELATIVE_PROFILE
+    assert strategy["broker_symbol"] == "XAUUSDm"
+    assert strategy["financial_binding"]["capture_symbol"] == "Quotes_A"
+    assert strategy["tester_symbol"] == "Review_A"
+    assert strategy["execution_allowed"] is False
+    assert list(package["partitions"]) == ["CONTINUOUS"]
+    part = package["partitions"]["CONTINUOUS"]
+    assert part["schedule_csv"].split(",")[:4] == ["SIGNAL_REPLAY_V3", package["strategy_sha256"],
+                                                     "CONTINUOUS", "Review_A"]
+    assert "Symbol=Review_A\n" in part["tester_ini"]
+    captures = {"CONTINUOUS": replay._csv(continuous_rows(package, False)).encode()}
+    for tester, reason in (("XAUUSDm", "BINDING_MISMATCH"), ("Quotes_A", "BINDING_MISMATCH"),
+                           ("Review_A", "QUALIFICATION_REQUIRED")):
+        with pytest.raises(ValueError, match=reason):
+            normalize(package, captures, evidence_changes={"financial_binding_sha256": pin, "tester_symbol": tester})
+    monkeypatch.setenv("RESEARCH_NATIVE_FINANCIAL_BINDING_SHA256", pin)
+    report = inspect_native_backtest(root, proposal, signals, reviewed_binding_sha256=pin)
+    assert report["status"] == "BLOCKED" and report["performance"] is None
+    assert "BACKTEST_FINANCIAL_NATIVE_QUALIFICATION_REQUIRED" in report["blockers"]
+    for replacement in ("", "f" * 64):
+        with pytest.raises(ValueError, match="FINANCIAL_BINDING_NOT_REVIEWED"):
+            replay.prepare_replay(root, proposal, record, selected, **{**options, "trusted_binding_sha256": replacement})
 
 
 def diagnostic_fixture(research, open_end=True):
