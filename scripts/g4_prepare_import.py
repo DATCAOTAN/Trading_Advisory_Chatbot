@@ -249,6 +249,88 @@ def prepare_verification(directory, expected_manifest_sha256):
     return payload, receipt
 
 
+def prepare_prestart_update(directory, manifest_sha256, dataset_folder, dataset_manifest_sha256,
+                           *, preserved_prestart_directory=None, preserved_prestart_manifest_sha256=None):
+    """Prepare only missing pre-date M1 history for the existing G4 custom symbol."""
+    payload, verified = prepare_verification(directory, manifest_sha256)
+    manifest, rows = load_dataset(Path(dataset_folder), expected_manifest_checksum=dataset_manifest_sha256)
+    request = manifest["request"]
+    original = json.loads((Path(directory) / "manifest.json").read_bytes())
+    existing_rows = list(csv.reader(io.StringIO((Path(directory) / "bars.tsv").read_text()), delimiter="\t"))
+    first, bar = existing_rows[:2]
+    if first != ["<DATE>", "<TIME>", "<OPEN>", "<HIGH>", "<LOW>", "<CLOSE>", "<TICKVOL>", "<VOL>", "<SPREAD>"]:
+        raise ValueError("PRESTART_BAR_SCHEMA_INVALID")
+    tester_start = int(datetime.strptime(bar[0], "%Y.%m.%d").replace(tzinfo=timezone.utc).timestamp())
+    start = int(datetime.fromisoformat(request["start"]).timestamp())
+    end = int(datetime.fromisoformat(request["end"]).timestamp())
+    prior = None
+    if (preserved_prestart_directory is None) != (preserved_prestart_manifest_sha256 is None):
+        raise ValueError("PRESERVED_PRESTART_PIN_REQUIRED")
+    if preserved_prestart_directory is not None:
+        prior_folder = Path(preserved_prestart_directory)
+        prior_bytes = (prior_folder / "prestart_manifest.json").read_bytes()
+        if checksum(prior_bytes) != preserved_prestart_manifest_sha256:
+            raise ValueError("PRESERVED_PRESTART_PIN_MISMATCH")
+        prior = json.loads(prior_bytes)
+        if (prior["schema_version"] != "g4-prestart-update/v1" or prior["count"] != 100
+                or prior["symbol"] != verified["symbol"] or prior["source_manifest_sha256"] != manifest_sha256
+                or prior["preserve_data_pins"] != verified["source_data_pins"]
+                or prior["tester_start_epoch"] != tester_start
+                or set(prior["files"]) != {"G4Verify.mq5", "G4ImportPins.mqh", "prestart.tsv", "G4Warmup.mq5", "G4WarmupPins.mqh"}
+                or any(checksum((prior_folder / name).read_bytes()) != pin for name, pin in prior["files"].items())
+                or end != int(datetime.fromisoformat(prior["start"]).timestamp())):
+            raise ValueError("PRESERVED_PRESTART_BINDING_INVALID")
+        prior_rows = list(csv.reader(io.StringIO((prior_folder / "prestart.tsv").read_text()), delimiter="\t"))
+        prior_start = int(datetime.fromisoformat(prior["start"]).timestamp())
+        prior_end = int(datetime.fromisoformat(prior["end"]).timestamp())
+        if (prior_rows[0] != first or len(prior_rows) != 101 or prior_end-prior_start != 6000 or prior_end > tester_start
+                or [int(datetime.strptime(row[0]+" "+row[1], "%Y.%m.%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+                    for row in prior_rows[1:]] != list(range(prior_start, prior_end, 60))):
+            raise ValueError("PRESERVED_PRESTART_COVERAGE_INVALID")
+        payload["preserved_prestart.tsv"] = (prior_folder / "prestart.tsv").read_bytes()
+    count = 200 if prior else 100
+    if (manifest["source"] != "MT5_AUTHENTICATED_LOCAL_TERMINAL" or manifest["account_environment"] != "DEMO"
+            or manifest["execution_authority"] is not False or manifest["quality"]["status"] != "VERIFIED"
+            or request["canonical_symbol"] != "XAUUSD" or request["broker_symbol"] != "XAUUSDm"
+            or request["kind"] != "bars" or request["timeframe"] != "M1"
+            or end > tester_start or end - start != count * 60
+            or [row["time"] for row in rows] != list(range(start, end, 60)) or len(rows) != count
+            or verified["source_bar_count"] != 245 or verified["source_tick_count"] != 63156):
+        raise ValueError("PRESTART_DATE_SCOPE_OR_SOURCE_INVALID")
+    # This bounded supplement does not change source sessions or historical financial certification.
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+    writer.writerow(first)
+    for row in rows:
+        stamp = datetime.fromtimestamp(row["time"], timezone.utc)
+        writer.writerow([stamp.strftime("%Y.%m.%d"), stamp.strftime("%H:%M:%S"),
+                         *[row[key] for key in ("open", "high", "low", "close", "tick_volume", "real_volume", "spread")]])
+    payload.pop("verification_manifest.json")
+    payload["prestart.tsv"] = stream.getvalue().encode("ascii")
+    payload["G4Warmup.mq5"] = (RESEARCH_SOURCE.parent / "G4Warmup.mq5").read_bytes()
+    folder = "G4Prestart_" + checksum(payload["prestart.tsv"])[:12]
+    payload["G4WarmupPins.mqh"] = (
+        f'#define G4_WARMUP_FOLDER "{folder}\\\\"\n'
+        f'#define G4_WARMUP_SHA256 "{checksum(payload["prestart.tsv"])}"\n'
+        f'#define G4_WARMUP_START {start}\n#define G4_TESTER_START {tester_start}\n'
+        f'#define G4_WARMUP_BARS {count}\n#define G4_PRIOR_BARS {100 if prior else 0}\n'
+        f'#define G4_PRIOR_START {prior_start if prior else 0}\n'
+        f'#define G4_PRIOR_PIN "{checksum(payload["preserved_prestart.tsv"]) if prior else ""}"\n').encode("ascii")
+    receipt = {"schema_version": "g4-prestart-update/v1", "symbol": verified["symbol"],
+        "source_manifest_sha256": manifest_sha256, "dataset_id": manifest["dataset_id"],
+        "dataset_manifest_sha256": dataset_manifest_sha256, "data_sha256": manifest["data_checksum"],
+        "source": manifest["source"], "environment": "DEMO", "count": count, "start": request["start"],
+        "end": request["end"], "tester_start_epoch": tester_start, "shift_seconds": 0,
+        "guest_folder": folder, "preserve_data_pins": verified["source_data_pins"],
+        "preserved_prestart_count": 100 if prior else 0,
+        "preserved_prestart_manifest_sha256": preserved_prestart_manifest_sha256,
+        "preserve_import_source_sha256": original["files"]["G4Import.mq5"],
+        "usage": "TESTER_PRESTART_ONLY_NOT_STRATEGY_OPTIMIZATION", "native_status": "NOT_RUN",
+        "financial_certification": False, "files": {name: checksum(raw) for name, raw in payload.items()}}
+    payload["prestart_manifest.json"] = canonical_bytes(receipt)
+    return payload, receipt
+
+
 def bind_capture_import(package_bytes, expected_sha256, directory, manifest_sha256):
     """Bind the existing capture contract to a pinned imported alias, not to financial authority."""
     if checksum(package_bytes) != expected_sha256:
@@ -310,11 +392,89 @@ def bind_capture_import(package_bytes, expected_sha256, directory, manifest_sha2
     return bound
 
 
+def prepare_financial_profile(snapshot_bytes, snapshot_sha256, comparison_bytes, comparison_sha256):
+    """Pin an inert native clone candidate; never create a symbol or approve a run."""
+    if checksum(snapshot_bytes) != snapshot_sha256 or checksum(comparison_bytes) != comparison_sha256:
+        raise ValueError("FINANCIAL_PROFILE_INPUT_PIN_MISMATCH")
+    snapshot, comparison = json.loads(snapshot_bytes), json.loads(comparison_bytes)
+    if (snapshot.get("schema_version") != "g4-current-symbol-observation/v1" or snapshot.get("symbol") != "XAUUSDm"
+            or snapshot.get("account_environment") != "DEMO" or snapshot.get("source") != "MT5_AUTHENTICATED_LOCAL_TERMINAL"
+            or snapshot.get("historical_validity") != "UNKNOWN_CURRENT_SNAPSHOT_ONLY" or snapshot.get("execution_allowed") is not False
+            or comparison.get("schema_version") != "r1-native-capture-comparison/v1"
+            or comparison.get("purpose") != "CAPTURE_ONLY" or comparison.get("byte_comparison") != "MATCH"
+            or comparison.get("tick_matches") != 52073 or comparison.get("signal_matches") != 290
+            or comparison.get("native_execution_attested") is not False
+            or any(not re.fullmatch(r"[a-f0-9]{64}", str(comparison.get(key, ""))) for key in ("capture_sha256", "strategy_sha256"))
+            or comparison.get("execution_allowed") is not False or comparison.get("financial_certification") is not False):
+        raise ValueError("FINANCIAL_PROFILE_EVIDENCE_SCOPE_INVALID")
+    groups = {
+        "Int": ("digits", "trade_calc_mode", "trade_exemode", "filling_mode", "order_mode", "trade_mode",
+                "trade_stops_level", "margin_hedged_use_leg", "swap_mode", "swap_rollover3days"),
+        "Num": ("point", "trade_tick_size", "trade_tick_value", "trade_tick_value_profit", "trade_tick_value_loss",
+                "trade_contract_size", "volume_min", "volume_max", "volume_step", "margin_initial",
+                "margin_maintenance", "margin_hedged", "swap_long", "swap_short"),
+        "Text": ("currency_base", "currency_profit", "currency_margin"),
+    }
+    reference, clone = [], []
+    contract = snapshot["contract"]
+    for kind, fields in groups.items():
+        for field in fields:
+            value = contract.get(field)
+            if kind == "Text":
+                if not isinstance(value, str) or not re.fullmatch(r"[A-Z]{3}", value):
+                    raise ValueError("FINANCIAL_PROFILE_SNAPSHOT_FIELD_INVALID:" + field)
+                literal = json.dumps(value)
+            elif kind == "Int":
+                if type(value) not in (int, bool) or (type(value) is bool and field != "margin_hedged_use_leg"):
+                    raise ValueError("FINANCIAL_PROFILE_SNAPSHOT_FIELD_INVALID:" + field)
+                literal = str(int(value))
+            else:
+                if type(value) not in (int, float) or not Decimal(str(value)).is_finite():
+                    raise ValueError("FINANCIAL_PROFILE_SNAPSHOT_FIELD_INVALID:" + field)
+                literal = str(value)
+            prop = "SYMBOL_" + field.upper()
+            reference.append(f"   if(!Ref{kind}({prop},{literal})) ok=false;")
+            clone.append(f"   if(!Same{kind}({prop})) ok=false;")
+    if (contract["trade_calc_mode"] != 0 or contract["trade_mode"] != 4 or not contract["filling_mode"] & 1
+            or contract["digits"] != 3 or contract["point"] != 0.001 or contract["trade_tick_size"] != 0.001
+            or contract["currency_base"] != "XAU" or contract["currency_profit"] != "USD" or contract["currency_margin"] != "XAU"
+            or any(contract[key] <= 0 for key in ("trade_tick_value", "trade_contract_size", "volume_min", "volume_max", "volume_step"))
+            or contract["volume_min"] > contract["volume_max"]):
+        raise ValueError("FINANCIAL_PROFILE_REFERENCE_UNSUPPORTED")
+    # Required quote representation is inherited from the approved BID-bar source, not a new market assumption.
+    reference.append("   if(!RefInt(SYMBOL_CHART_MODE,SYMBOL_CHART_MODE_BID)) ok=false;")
+    clone.extend(["   if(!SameInt(SYMBOL_CHART_MODE)) ok=false;",
+                  "   if(!SameMarginRate(ORDER_TYPE_BUY) || !SameMarginRate(ORDER_TYPE_SELL)) ok=false;",
+                  "   if(!SameSessions(false) || !SameSessions(true)) ok=false;"])
+    header = (f'#define G4_FINANCIAL_SNAPSHOT_SHA256 "{snapshot_sha256}"\n'
+              f'#define G4_FINANCIAL_COMPARISON_SHA256 "{comparison_sha256}"\n'
+              "bool ReferenceMatchesSnapshot()\n{\n   bool ok=true;\n" + "\n".join(reference) + "\n   return ok;\n}\n"
+              "bool FinancialReadback()\n{\n   bool ok=true;\n" + "\n".join(clone) + "\n   return ok;\n}\n").encode("ascii")
+    source = (RESEARCH_SOURCE.parent / "G4FinancialProfile.mq5").read_bytes()
+    target = "XAUUSD_G4FIN_" + comparison_sha256[:8]
+    if (f'#define G4_FINANCIAL_TARGET "{target}"'.encode() not in source
+            or b'input bool ApproveNewResearchProfile=false;' not in source):
+        raise ValueError("FINANCIAL_PROFILE_SOURCE_BINDING_INVALID")
+    payload = {"G4FinancialProfile.mq5": source, "G4FinancialProfilePins.mqh": header}
+    manifest = {"schema_version": "g4-financial-profile-candidate/v1", "symbol": target,
+        "preserved_symbol": "XAUUSD_G4Rf0386d9a", "broker_origin": "XAUUSDm",
+        "snapshot_sha256": snapshot_sha256, "comparison_sha256": comparison_sha256,
+        "source_capture_sha256": comparison["capture_sha256"], "historical_validity": snapshot["historical_validity"],
+        "source_bars": 546, "source_ticks": 63156, "status": "PREPARED_NOT_NATIVE_VERIFIED",
+        "profile_creation_authorized": False, "tester_run_authorized": False, "execution_allowed": False,
+        "files": {name: checksum(raw) for name, raw in payload.items()}}
+    payload["financial_profile_manifest.json"] = canonical_bytes(manifest)
+    return payload, manifest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--package", type=Path)
     inputs.add_argument("--verify-existing-media", type=Path)
+    inputs.add_argument("--financial-snapshot", type=Path)
+    parser.add_argument("--capture-comparison", type=Path)
+    parser.add_argument("--comparison-sha256")
     parser.add_argument("--manifest-sha256")
     parser.add_argument("--sha256")
     parser.add_argument("--output", type=Path, required=True)
@@ -322,7 +482,15 @@ def main():
     parser.add_argument("--prestart-manifest-sha256")
     parser.add_argument("--recovery-mode", choices=("CONFIGURATION_ONLY", "IMPORT"))
     args = parser.parse_args()
-    if args.verify_existing_media is not None:
+    if args.financial_snapshot is None and any((args.capture_comparison, args.comparison_sha256)):
+        parser.error("comparison inputs belong only to financial-snapshot preparation")
+    if args.financial_snapshot is not None:
+        if (not args.sha256 or not args.capture_comparison or not args.comparison_sha256
+                or any((args.manifest_sha256, args.prestart_folder, args.prestart_manifest_sha256, args.recovery_mode))):
+            parser.error("financial candidate requires snapshot/comparison and their pins only")
+        payload, manifest = prepare_financial_profile(args.financial_snapshot.read_bytes(), args.sha256,
+            args.capture_comparison.read_bytes(), args.comparison_sha256)
+    elif args.verify_existing_media is not None:
         if not args.manifest_sha256 or any((args.sha256, args.prestart_folder, args.prestart_manifest_sha256, args.recovery_mode)):
             parser.error("verification requires only existing media, manifest pin and output")
         payload, manifest = prepare_verification(args.verify_existing_media, args.manifest_sha256)
@@ -335,6 +503,10 @@ def main():
     for name, content in payload.items():
         with (args.output / name).open("xb") as stream:
             stream.write(content)
+    if args.financial_snapshot is not None:
+        print(json.dumps({"status": manifest["status"], "manifest_sha256": checksum(payload["financial_profile_manifest.json"]),
+                          "target": manifest["symbol"], "files": sorted(payload)}))
+        return
     if args.verify_existing_media is not None:
         print(json.dumps({"status": "VERIFICATION_ONLY_PREPARED_NOT_NATIVE_VERIFIED", **manifest}))
         return

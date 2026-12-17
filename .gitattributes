@@ -1,0 +1,7 @@
+# Preserve byte-pinned research sources across Windows and Unix checkouts.
+tools/mt5_bridge/research/G4Import.mq5 text eol=lf
+# The final empty line is part of the compiled source pin 023c27f7c048.
+tools/mt5_bridge/research/G4FinancialProfile.mq5 text eol=lf whitespace=-blank-at-eof
+tools/mt5_bridge/research/G4Warmup.mq5 text eol=lf
+tools/mt5_bridge/research/SignalReplay.mq5 text eol=lf
+tools/mt5_bridge/research/ParityDecimal.mqh text eol=crlf

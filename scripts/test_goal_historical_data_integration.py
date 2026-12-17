@@ -75,6 +75,41 @@ def acquire(subject):
     return subject.acquire_goal_history("A", view["key"], view["proposal"].head.revision_id, request["request_id"])
 
 
+@pytest.mark.parametrize("case", ["ok", "pin", "wrong_window", "changed_data"])
+def test_use_exact_existing_archive_never_calls_bridge_or_approves(app, tmp_path, monkeypatch, case):
+    subject, db, _ = setup(app, tmp_path, monkeypatch)
+    view = subject.inspect_goal_research("A")
+    proposal = view["proposal"]
+    request = historical_requests(proposal)[0][0]
+    export = request.export
+    if case == "wrong_window":
+        from dataclasses import replace
+        export = replace(export, end=(datetime.fromisoformat(export.end) + timedelta(minutes=1)).isoformat())
+    start = datetime.fromisoformat(export.start)
+    count = int((datetime.fromisoformat(export.end) - start).total_seconds() // 60)
+    folder, manifest = persist_dataset(Config.DATA_DIR / "research" / "mt5", export, bars(count, start),
+                                       contract=CONTRACT, acquired_at=(START + timedelta(days=1)).isoformat())
+    if case == "changed_data":
+        (folder / "data.jsonl").write_bytes(b"changed")
+    pin = "0" * 64 if case == "pin" else manifest["manifest_checksum"]
+    before = copy.deepcopy(db.docs["A"])
+
+    def select():
+        return subject.acquire_goal_history("A", view["key"], proposal.head.revision_id, request.request_id,
+                                           local_source=(folder.name, pin))
+
+    if case == "ok":
+        result = select()["requests"][0]
+        assert result["dataset_id"] == folder.name and result["approval"] == "NOT_APPROVED"
+        assert subject.inspect_goal_research("A")["proposal"] == proposal
+        assert select()["requests"][0] == result
+    else:
+        with pytest.raises(ValueError, match="PIN_MISMATCH|REQUEST_MISMATCH|CHECKSUM_MISMATCH"):
+            select()
+        assert db.docs["A"] == before
+    assert subject.research_history_client.calls == []
+
+
 def approve(subject):
     view = subject.inspect_goal_research("A")
     report = subject.inspect_goal_historical_data("A")["requests"][0]
@@ -160,6 +195,27 @@ def test_source_approval_r2_and_proposal_acceptance_are_separate(app, tmp_path, 
         prepare(subject)
     review(subject)
     assert subject.inspect_goal_research("A")["proposal"].review_status(after.head.revision_id) == "ACCEPTED_FOR_NEXT_RESEARCH_STAGE"
+
+
+def test_delegated_review_records_provenance_without_execution_authority(app, tmp_path, monkeypatch):
+    subject, _, _ = setup(app, tmp_path, monkeypatch)
+    view = subject.inspect_goal_research("A")
+    subject.develop_goal_research("A", view["key"], view["proposal"].head.revision_id,
+        development_json=view["proposal"].head.content.development.model_dump_json(),
+        confirmed_signal_rules=True, delegated_by_operator=True)
+    acquire(subject)
+    view = subject.inspect_goal_research("A")
+    request = subject.inspect_goal_historical_data("A")["requests"][0]
+    subject.approve_goal_history("A", view["key"], view["proposal"].head.revision_id,
+        request["request_id"], request["manifest_sha256"], delegated_by_operator=True)
+    view = subject.inspect_goal_research("A")
+    subject.review_goal_research("A", view["key"], view["proposal"].head.revision_id, delegated_by_operator=True)
+    record = subject._goal_research_context("A")[6]
+    assert record["signal_rules_review"]["approval_provenance"] == "OPERATOR_DELEGATED_CODEX"
+    assert next(iter(record["historical"].values()))["source_approval"]["approval_provenance"] == "OPERATOR_DELEGATED_CODEX"
+    assert record["research_review_provenance"]["revision_id"] == view["proposal"].head.revision_id
+    assert not subject.inspect_goal_research("A")["proposal"].execution_allowed
+    assert "feature_run" not in record and "signal_run" not in record and "pilot_policy_review" not in record
 
 
 def test_approved_partition_is_reproducible_disjoint_and_has_unscored_context(app, tmp_path, monkeypatch):

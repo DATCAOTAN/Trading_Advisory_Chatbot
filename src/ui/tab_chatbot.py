@@ -542,6 +542,8 @@ def _render_goal_research(orchestrator) -> None:
         st.text(f"Proposal: {proposal.proposal_id}")
         st.text(f"Revision: {proposal.head.revision_id} | Origin: {proposal.origin}")
         st.text(f"Review: {proposal.review_status(proposal.head.revision_id)}")
+        if view.get("pilot_review"):
+            _render_goal_replay_review(orchestrator, session_id, view, proposal)
         evidence_status = "EVIDENCE_PENDING" if proposal.head.evidence_status() != "VALIDATED" else "VALIDATED_DATA_ONLY"
         st.text(f"Evidence: {evidence_status} (no claim support or research approval inferred)")
         if proof:
@@ -561,6 +563,14 @@ def _render_goal_research(orchestrator) -> None:
             orchestrator.develop_goal_research(session_id, key, proposal.head.revision_id)
             st.rerun()
         development = proposal.head.content.development
+        with st.form(f"research_specification_{key}_{proposal.head.revision_id}"):
+            specification_json = st.text_area("Edit structured specification and test plan (JSON)",
+                value=development.model_dump_json(indent=2) if development else "", height=320)
+            save_specification = st.form_submit_button("Save specification revision")
+        if save_specification:
+            orchestrator.develop_goal_research(session_id, key, proposal.head.revision_id,
+                                               development_json=specification_json)
+            st.rerun()
         if development is not None:
             st.subheader("Strategy specification and test plan")
             review = development.review()
@@ -570,16 +580,8 @@ def _render_goal_research(orchestrator) -> None:
             for label in ("missing_information", "conflicts", "unsupported"):
                 if review[label]:
                     st.warning(label.replace("_", " ").capitalize() + ": " + "; ".join(review[label]))
-            with st.form(f"research_specification_{key}_{proposal.head.revision_id}"):
-                specification_json = st.text_area("Edit structured specification and test plan (JSON)",
-                    value=development.model_dump_json(indent=2), height=320)
-                save_specification = st.form_submit_button("Save specification revision")
-            if save_specification:
-                orchestrator.develop_goal_research(session_id, key, proposal.head.revision_id,
-                                                   development_json=specification_json)
-                st.rerun()
             _render_goal_signal_rules(orchestrator, session_id, key, proposal)
-            _render_goal_historical_data(orchestrator, session_id, key, proposal)
+            _render_goal_historical_data(orchestrator, session_id, key, proposal, pilot_draft=view.get("pilot_scenario_draft"))
         with st.expander("Revision history"):
             for revision in proposal.revisions:
                 st.text(f"{revision.revision_id} | {revision.author} | {proposal.review_status(revision.revision_id)}")
@@ -591,7 +593,75 @@ def _render_goal_research(orchestrator) -> None:
         st.warning(reason if re.fullmatch(r"[A-Z][A-Z0-9_]{2,90}", reason) else "RESEARCH_STATE_INVALID_OR_UNAVAILABLE")
 
 
-def _render_goal_historical_data(orchestrator, session_id, key, proposal) -> None:
+def _render_goal_replay_review(orchestrator, session_id, view, proposal) -> None:
+    from src.services.trading.research.data_integration import cost_readiness
+
+    review = view["pilot_review"]
+    saved = view.get("pilot_policy_review")
+    revision = proposal.head.revision_id
+    suffix = f"{view['key']}_{revision}"
+    development = proposal.head.content.development
+    with st.expander("G4 operator review", expanded=True):
+        st.text(f"Draft {review['draft']['revision_id']} → imported {review['imported_revision_id']}")
+        st.text(f"Current revision {revision} | {proposal.review_status(revision)}")
+        st.text("Signal rules: " + ("CONFIRMED" if view["pilot_rules_confirmed"] else "NOT_CONFIRMED"))
+        if development is not None:
+            st.json({"rules": [rule.model_dump(mode="json") for rule in development.signal_rules],
+                     "window": development.model_dump(mode="json").get("historical_window")}, expanded=False)
+        bar = next((item for item in orchestrator.inspect_goal_historical_data(session_id)["requests"]
+                    if item.get("manifest_sha256") == review["bar_source"]["manifest_sha256"]), {})
+        st.json({"bar_source": {**review["bar_source"], "approval": bar.get("approval", "NOT_APPROVED")},
+                 "tick_source": {**review["tick_source"], "decision_recorded": bool(saved) or bool(
+                     (view.get("pilot_tick_review") or {}).get("revision_id") == revision
+                     and (view.get("pilot_tick_review") or {}).get("tick", {}).get("manifest_sha256")
+                     == review["tick_source"]["manifest_sha256"]),
+                     "scoped_review": view.get("pilot_tick_review")},
+                 **{key: review[key] for key in ("symbol_metadata", "fixed_profile")}}, expanded=False)
+        st.text("SMA exit stays active; SL/TP are additional protective exits.")
+        st.text("Offline symbol and clock still require qualification. This review cannot start Tester.")
+        costs = cost_readiness(proposal)
+        st.json(costs, expanded=False)
+        brackets = view.get("pilot_bracket_revisions", [])
+        if brackets and brackets[-1]["revision_id"] == revision:
+            st.text("Entry-relative bracket: APPROVED_RESEARCH_BRACKET_ONLY")
+            st.json(brackets[-1], expanded=True)
+            st.warning("Previously inspected OOS is diagnostic, not an independent holdout. "
+                       "Native symbol, clock and rollover/swap remain unresolved; Tester is not authorized.")
+            st.text("Continuous replay preserves positions across IS/OOS. An open final position is "
+                    "OPEN_AT_WINDOW_END / INCONCLUSIVE; no forced EXIT or realized-return PASS.")
+            return
+        delegated = view.get("pilot_scenario_draft")
+        proposed = {}
+        try:
+            preview = orchestrator.inspect_goal_replay_policy_preview(session_id, view["key"], revision)
+            proposed = preview["fields"]
+            st.caption(f"PROPOSED / UNAPPROVED — {preview['candidate_closes']} possible closes; "
+                       f"nominal maximum stop loss {preview['max_snapshot_loss']} {proposed['currency']}; "
+                       f"longest observed delay {preview['max_observed_delay_ms']} ms. "
+                       "This is not a signal evaluation or a fill simulation.")
+            if delegated:
+                st.text(f"IS-only frozen bracket | modeled maximum loss before unknown swap: {preview['max_modeled_loss']} USD")
+                st.warning("Rollover or supported swap model not verified. Offset and offline symbol qualification are pending.")
+            st.table([{"Field": name, "Example (not approved)": str(value)} for name, value in proposed.items()])
+        except ValueError as exc:
+            st.warning(str(exc) if re.fullmatch(r"[A-Z][A-Z0-9_]{2,90}", str(exc)) else "REPLAY_PREVIEW_UNAVAILABLE")
+        if saved:
+            st.text("Tick and policy decisions recorded; changes to specification or costs require a new review.")
+        load_example = bool(proposed) and not saved and (bool(delegated) or
+            st.checkbox("Copy examples into draft fields only", key=f"pilot_example_{suffix}"))
+        with st.form(f"pilot_policy_{suffix}"):
+            fields = {name: st.text_input(name, value=str(saved["fields"][name]) if saved else
+                                         str(proposed.get(name, "")) if load_example else "")
+                      for name in review["missing_review"]["policy"]}
+            tick = st.checkbox("Approve this exact PARTIAL tick archive for this pilot only")
+            policy = st.checkbox("Approve the fixed replay policy above and the confirmed costs")
+            if st.form_submit_button("Record tick and policy decisions"):
+                orchestrator.review_goal_replay_policy(session_id, view["key"], revision, fields,
+                                                       tick_approved=tick, policy_approved=policy)
+                st.rerun()
+
+
+def _render_goal_historical_data(orchestrator, session_id, key, proposal, *, pilot_draft=None) -> None:
     import json
 
     development = proposal.head.content.development
@@ -616,9 +686,10 @@ def _render_goal_historical_data(orchestrator, session_id, key, proposal) -> Non
         names = ("spread", "commission", "swap", "slippage")
         for name in names:
             existing = next((c for c in development.transaction_costs if c.name and c.name.casefold() == name), None)
-            value = st.text_input(name.capitalize() + " value", value=str(existing.value) if existing and existing.value is not None else "")
-            unit = st.text_input(name.capitalize() + " unit", value=existing.unit if existing and existing.unit else "")
-            source = st.text_input(name.capitalize() + " source / assumption", value=existing.definition if existing and existing.definition else "")
+            fallback = (pilot_draft or {}).get("assumptions", {}).get("cost_drafts", {}).get(name, {})
+            value = st.text_input(name.capitalize() + " value", value=str(existing.value) if existing and existing.value is not None else str(fallback.get("value", "")))
+            unit = st.text_input(name.capitalize() + " unit", value=existing.unit if existing and existing.unit else fallback.get("unit", ""))
+            source = st.text_input(name.capitalize() + " source / assumption", value=existing.definition if existing and existing.definition else fallback.get("definition", ""))
             costs.append((name, value, unit, source))
         save_costs = st.form_submit_button("Save cost assumptions revision")
     if save_costs:
@@ -645,6 +716,14 @@ def _render_goal_historical_data(orchestrator, session_id, key, proposal) -> Non
         with st.expander(f"{report['request']['export']['canonical_symbol']} / {report['request']['export']['timeframe']} historical input", expanded=True):
             st.json(report)
             if report["acquisition"] != "ACQUIRED":
+                with st.form("history_local_source_" + suffix):
+                    dataset_id = st.text_input("Local dataset ID", max_chars=41)
+                    manifest_pin = st.text_input("Manifest SHA-256", max_chars=64)
+                    use_local = st.form_submit_button("Use existing archive for review")
+                if use_local:
+                    orchestrator.acquire_goal_history(session_id, key, proposal.head.revision_id, request_id,
+                                                      local_source=(dataset_id.strip(), manifest_pin.strip().lower()))
+                    st.rerun()
                 confirmed = st.checkbox("I request this exact read-only DEMO historical export", key="history_acquire_confirm_" + suffix)
                 if st.button("Acquire historical DEMO data", disabled=not confirmed, key="history_acquire_" + suffix):
                     orchestrator.acquire_goal_history(session_id, key, proposal.head.revision_id, request_id,
@@ -741,6 +820,11 @@ def _render_goal_research_signals(orchestrator, session_id, key, proposal):
                                             key=f"signal_detail_{partition}_{view['result_sha256']}")
                     st.json(rows[index - 1], expanded=False)
     _render_native_backtest(proposal, view)
+    if view["status"] == "PASS" and orchestrator.inspect_goal_research(session_id).get("pilot_policy_review"):
+        if st.button("Prepare approved native replay package", key=f"pilot_prepare_{key}_{revision_id}"):
+            pilot = orchestrator.inspect_goal_research(session_id)
+            st.text(orchestrator.prepare_goal_native_replay(session_id, key, revision_id,
+                continuous=bool(pilot.get("pilot_bracket_revisions"))))
 
 
 def _render_native_backtest(proposal, signals):

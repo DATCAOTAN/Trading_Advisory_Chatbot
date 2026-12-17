@@ -3650,3 +3650,24 @@ Verification: `FOCUSED_PASS` / `NATIVE_RUNTIME_ACCEPTANCE_PENDING`
 - Runbook defines one separately authorized CAPTURE_ONLY session with pinned
   toolchain/source/input, clean compile, no-overwrite and timeout/stop gates.
   Full financial/report admission remains blocked; no production/native run.
+
+## 2026-12-17 - Recovered native producer integration over d94a726
+
+- Integrate G3 offline tooling and G4 operator review, warm-up, policy,
+  continuous replay, CAPTURE_ONLY normalization and Financial Profile preparation.
+  Preserve alias binding, review separation and strict financial admission.
+- Preserve byte-pinned native sources on checkout. Reproduced the prior
+  financial source/header/manifest in memory (3/3 matches). Prior compile
+  0 errors/0 warnings, not rerun. G3 math 146/146 operator-reported.
+- G4 capture MATCH: 52,073 ticks, 290 observations, two boundaries; raw
+  private inputs incomplete after recovery. No financial certification.
+- Service attempt blocked before creation on CAPTURE safety or reference
+  financial snapshot mismatch. Unknown property; obtain original Experts log.
+  Financial mapping, historical clock/cost qualification and continuous
+  diagnostic admission remain open. OOS is not an independent holdout.
+- FOCUSED_PASS: 495 focused + 4,471 complementary offline tests passed,
+  158 subtests passed, 60 private-evidence skips, one ISO test excluded.
+  Documentation integrity: 13 passed. Lifecycle recheck: 12 (not additive).
+  Python syntax and PowerShell parsing passed. No native execution,
+  production change, broker operation or trusted receipt. Continue on main
+  after integration, not from the two dirty historical branches.

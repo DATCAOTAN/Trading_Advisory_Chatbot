@@ -3865,3 +3865,29 @@ Guest probe safety evidence is not permission to run generated code, and does no
   of native/48-test acceptance. Private capture ISO readback 5/5 matched.
   One bounded capture procedure is in native_math_isolation.md, defaults off.
   No VM, MT5, Tester, broker authority or application process was changed.
+
+## Recovered G3/G4 integration (2026-12-17) - supersedes pending capture
+
+- Continue from the verified integration on origin/main based on d94a726,
+  not either dirty recovery checkout. Retain the locked G0-G8 architecture.
+  G3 tooling, operator review, local archive binding, relative brackets,
+  continuous replay, CAPTURE_ONLY, warm-up and financial preparation are
+  integrated. Existing import verification and capture alias binding remain.
+- G3: operator-reported 146/146 in guest. G4: normalized CAPTURE_ONLY MATCH
+  (52,073 ticks, 290 observations, both boundaries). Not an execution receipt.
+  The recovered comparison survives, but the original 63,156-tick PARTIAL
+  archive, pre-start archives, full private package and raw CSV/ZIP are missing
+  on the recovered host. Do not reconstruct them from summary counts.
+- Prior pinned Financial Profile compilation: 0 errors, 0 warnings. Operator
+  attempted the Service once; it stopped before creation: CAPTURE safety or
+  reference financial snapshot mismatch. Exact predicate/property unknown.
+  Next: read the original Experts block, not a retry or a change to expected
+  values. See docs/operations/native_math_isolation.md.
+- FULL_BACKTEST remains blocked. Dedicated financial symbol binding,
+  continuous diagnostic admission, reference validation and historical
+  contract/clock/swap qualification remain separate. The 16:58 entry has
+  no following signal exit by 17:00; no assumed fill, close or zero swap.
+  Carry-over OOS is diagnostic only. No promotion or execution authorization.
+- FOCUSED_PASS plus complementary offline regression: 495 focused and
+  4,471 neighboring tests passed, 158 subtests passed. 60 private-evidence
+  skips, one ISO-building test deselected. No native re-verification.

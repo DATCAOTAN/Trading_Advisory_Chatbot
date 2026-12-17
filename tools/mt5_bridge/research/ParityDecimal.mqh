@@ -96,7 +96,7 @@ string DPack(string digits,int exponent,bool negative,bool rounded=true,bool sti
    {
       string tail=StringSubstr(digits,28); digits=StringSubstr(digits,0,28);
       int first=(int)StringGetCharacter(tail,0)-48;
-      bool rest=sticky || PTrim(StringSubstr(tail,1))!="0" && StringLen(tail)>1;
+      bool rest=sticky || (PTrim(StringSubstr(tail,1))!="0" && StringLen(tail)>1);
       if(first>5 || (first==5 && (rest || ((int)StringGetCharacter(digits,27)-48)%2==1)))
          digits=PAdd(digits,"1");
       exponent+=extra;

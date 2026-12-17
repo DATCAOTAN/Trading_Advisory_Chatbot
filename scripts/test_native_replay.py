@@ -1,6 +1,7 @@
 """Synthetic transport/contract fixtures only; no native invocation or receipts."""
 import copy
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
 import pytest
@@ -10,33 +11,61 @@ from scripts.test_historical_features import configured, compute
 from scripts.test_historical_signals import evaluate, rule
 from src.config import Config
 from src.services.trading.research import native_replay as replay
-from src.services.trading.research.data_integration import cost_readiness
-from src.services.trading.research.historical_dataset import canonical_bytes, checksum
+from src.services.trading.research.data_integration import cost_readiness, historical_requests
+from src.services.trading.research.evidence_verification import ApprovedHistoricalSource
+from src.services.trading.research.historical_dataset import canonical_bytes, checksum, persist_dataset, utc
+from src.services.trading.research.historical_signals import rule_contract
+from src.services.trading.research.input_package import _publish
 from src.services.trading.research.native_backtest import inspect_native_backtest
+from src.services.trading.research.proposal import ResearchContent, ResearchProposal
 
 
 @pytest.fixture
-def research(app, tmp_path, monkeypatch):
+def research(app, tmp_path, monkeypatch, request):
+    relative = getattr(request, "param", None) == "relative"
+    costs = [{"name": name, "value": 0, "unit": unit, "definition": "Explicit fixture assumption only."}
+             for name, unit in (("spread", "broker points"), ("commission", "USD/lot round-trip"),
+                                ("swap", "USD/trade"), ("slippage", "broker points/execution"))]
     subject, _, _ = configured(app, tmp_path, monkeypatch, signal_rules=[rule()], confirmed=True,
-                               specification_updates={"reentry": []})
+                               costs=getattr(request, "param", None) != "capture",
+                               specification_updates={"reentry": []}, transaction_costs=costs if relative else None)
     compute(subject, approved=True)
     signals = evaluate(subject, approved=True)
     proposal = subject.inspect_goal_research("A")["proposal"]
     record = subject._goal_research_context("A")[6]
     root = Config.DATA_DIR / "research"
+    request = historical_requests(proposal)[0][0].export
+    window = proposal.head.content.development.historical_window
+    start, split, end = [int(utc(value).timestamp()) for value in (window.start, window.split, window.end)]
+    close_stamps = {split * 1000 - 1, end * 1000 - 1}
+    stamps = sorted({stamp * 1000 + 1 for stamp in range(int(utc(request.start).timestamp()), end + 1, 60)} | close_stamps)
+    ticks = [{"time": stamp // 1000, "time_msc": stamp, "bid": 4010 if stamp in close_stamps else 3999.95,
+              "ask": 4010.05 if stamp in close_stamps else 4000, "last": 0, "flags": 6} for stamp in stamps]
+    tick_request = replace(request, kind="ticks",
+                           end=(utc(window.end) + timedelta(seconds=1)).isoformat(), warmup_records=1)
+    folder, manifest = persist_dataset(root / "mt5", tick_request, ticks,
+                                       contract={"trade_tick_size": 0.01, "trade_tick_value": 1,
+                                                 "volume_min": 0.01, "volume_max": 200,
+                                                 "volume_step": 0.01, "currency_profit": "USD",
+                                                 "point": 0.01, "digits": 2, "trade_stops_level": 0},
+                                       acquired_at=datetime.now(timezone.utc).isoformat())
     policy = {"profile": replay.PROFILE, "signal_sha256": signals["result_sha256"], "side": "BUY", "volume": "0.01",
               "stop_loss": "3990", "take_profit": "4010", "risk_cap": "10", "currency": "USD",
-              "server_utc_offset_seconds": 7200, "max_signal_delay_ms": 100, "tick_dataset_sha256": "1" * 64,
+              "server_utc_offset_seconds": 7200, "max_signal_delay_ms": 100, "tick_dataset_sha256": manifest["data_checksum"],
               "cost_assumptions_sha256": checksum(canonical_bytes(cost_readiness(proposal)["assumptions"])),
-              "deviation_points": 0, "risk_fraction": "0.01"}
-    return root, proposal, record, policy, signals
+              "deviation_points": 0, "risk_fraction": "0.01", "initial_deposit": "1000", "leverage": 100}
+    if relative:
+        policy = {name: value for name, value in policy.items() if name not in {"stop_loss", "take_profit"}}
+        policy.update(profile=replay.RELATIVE_PROFILE, stop_distance="10", target_distance="10")
+    return root, proposal, record, policy, signals, ApprovedHistoricalSource(folder, manifest["manifest_checksum"], proposal.scope)
 
 
-def prepare(research, policy=None, approval=None):
-    root, proposal, record, original, _ = research
+def prepare(research, policy=None, approval=None, *, continuous=False):
+    root, proposal, record, original, _, source = research
     policy = original if policy is None else policy
     return replay.prepare_replay(root, proposal, record, policy, now=datetime.now(timezone.utc),
-                                 reviewed_policy_sha256=approval if approval is not None else checksum(canonical_bytes(policy)))
+                                 reviewed_policy_sha256=approval if approval is not None else checksum(canonical_bytes(policy)),
+                                 tick_source=source, continuous=continuous)
 
 
 def capture(package, part):
@@ -44,11 +73,14 @@ def capture(package, part):
     signals = window["signals"]
     start, end = window["start"] * 1000, window["end"] * 1000
     entry = signals[0]["signal_time"] * 1000 + 1
-    rows = [["META", package["strategy_sha256"], part, 5000, "USD", "0.01"], ["EQUITY", start, "1000"]]
+    rows = [["META", package["strategy_sha256"], part, 5000, "USD", "0.01", 100], ["EQUITY", start, "1000"]]
+    rows.extend(["TICK", *quote] for quote in window["ticks"])
     for index, item in enumerate(signals):
         stamp = item["signal_time"]
         rows.append(["SIGNAL", index, stamp, item["action"], int(item["triggered"]), stamp * 1000 + 1])
         if not index:
+            if package["strategy"]["policy"]["profile"] == replay.RELATIVE_PROFILE:
+                rows.append(["BRACKET", index, "4000", "3990", "4010", "0.01"])
             rows.append(["ACTION", index, "1", "2", "4000", "10"])
         if stamp * 1000 + 1 < end:
             rows.append(["EQUITY", stamp * 1000 + 1, "999"])
@@ -71,13 +103,16 @@ def normalize(package, captures, *, evidence_changes=None):
 
 
 def test_repeatable_export_and_result_normalization_without_receipt(research):
-    root, proposal, _, _, signals = research
+    root, proposal, _, _, signals, _ = research
     package = prepare(research)
     assert package == prepare(research)
     assert package["strategy"]["broker_symbol"] == "XAUUSDm"
     assert package["strategy"]["signal_request"]["revision_id"] == proposal.head.revision_id
     path = replay.publish_replay_package(root, package)
     assert replay.publish_replay_package(root, package) == path
+    assert len(list((root / "results").glob("replay_tester_*.ini"))) == 2
+    assert "Model=4\nExecutionMode=0" in package["partitions"]["IS"]["tester_ini"]
+    assert "UseLocal=1\nUseRemote=0\nUseCloud=0" in package["partitions"]["OOS"]["tester_ini"]
     captures = {part: capture(package, part) for part in ("IS", "OOS")}
     result, raw = normalize(package, captures)
     assert normalize(package, captures) == (result, raw)
@@ -88,6 +123,209 @@ def test_repeatable_export_and_result_normalization_without_receipt(research):
     assert replay.publish_replay_result(root, result, raw) == path
     assert not list((root / "results").glob("native_tester_receipt*"))
     assert inspect_native_backtest(root, proposal, signals)["performance"] is None
+
+
+@pytest.mark.parametrize(("policy", "reason"), [
+    ({"stop_loss": "3999.99"}, "SIGNAL_BRACKET_MISMATCH"),
+    ({"risk_cap": "9.99"}, "SIGNAL_SNAPSHOT_RISK_EXCEEDED"),
+    ({"volume": "0.015"}, "VOLUME_OR_BRACKET_GRID_MISMATCH"),
+])
+def test_actual_signal_policy_checks_fail_before_package(research, policy, reason):
+    with pytest.raises(ValueError, match=reason):
+        prepare(research, {**research[3], **policy})
+
+
+def test_preview_checks_all_possible_closes_without_signals():
+    contract = {"trade_tick_size": .01, "trade_tick_value": 1, "volume_min": .01,
+                "volume_max": 1, "volume_step": .01, "currency_profit": "USD"}
+    report = replay.preview_buy_policy(contract, [[60120, "100", "100.05"], [120150, "102", "102.05"]],
+                                       [(0, 180)], 60)
+    assert report["status"] == "PROPOSED_UNAPPROVED" and report["candidate_closes"] == 2
+    assert report["fields"]["stop_loss"] == "99.99"
+    assert report["max_snapshot_loss"] == "2.06" and report["max_observed_delay_ms"] == 150
+
+
+def test_delegated_is_bracket_includes_costs_without_using_oos():
+    contract = {"trade_tick_size": .01, "point": .01, "trade_tick_value": 1,
+                "volume_min": .01, "volume_max": 1, "volume_step": .01, "currency_profit": "USD"}
+    scenario = {"fields": {"volume": "0.01", "risk_cap": "5", "initial_deposit": "10000",
+                           "risk_fraction": "0.01", "max_signal_delay_ms": 1000},
+                "commission_per_lot_round_trip": "10", "slippage_points": "20"}
+    rows = [[60120, "100", "100.05"], [120150, "102", "102.05"]]
+    result = replay.preview_buy_policy(contract, rows + [[180001, "999", "999.05"]],
+                                      [(0, 180)], 60, scenario=scenario)
+    assert result == replay.preview_buy_policy(contract, rows, [(0, 180)], 60, scenario=scenario)
+    assert result["fields"]["take_profit"] == "102.26"
+    assert Decimal(result["max_modeled_loss"]) == Decimal("2.56") and result["calibration"] == "IS_ONLY"
+    scenario["fields"]["risk_cap"] = "2.55"
+    with pytest.raises(ValueError, match="IS_BRACKET_OR_BUDGET_INCOMPATIBLE"):
+        replay.preview_buy_policy(contract, rows, [(0, 180)], 60, scenario=scenario)
+
+
+@pytest.mark.parametrize("ask,stop,target", [("100.005", "99.01", "102.01"),
+                                           ("4065.187", "4064.19", "4067.19")])
+def test_relative_bracket_rounding_and_quote_side(ask, stop, target):
+    policy = {"profile": replay.RELATIVE_PROFILE, "side": "BUY", "stop_distance": "1", "target_distance": "2"}
+    assert replay.entry_bracket(policy, {"trade_tick_size": "0.01"}, "99", ask) == (Decimal(stop), Decimal(target))
+    with pytest.raises(ValueError, match="BRACKET_INVALID"):
+        replay.entry_bracket({**policy, "stop_distance": "0"}, {"trade_tick_size": "0.01"}, "99", ask)
+
+
+def test_relative_calibration_uses_only_is_entries_and_preserves_inputs():
+    contract = {"trade_tick_size": .01, "point": .01, "trade_tick_value": 1,
+                "volume_min": .01, "volume_max": 1, "volume_step": .01, "currency_profit": "USD"}
+    policy = {"profile": replay.PROFILE, "side": "BUY", "stop_loss": "90", "take_profit": "110",
+              "volume": "0.01", "currency": "USD", "max_signal_delay_ms": 1000}
+    signals = {"partitions": {"IS": [{"action": "ENTRY", "triggered": True, "signal_time": 60}], "OOS": []}}
+    quotes = [[60001, "99.95", "100"]]
+    frozen = copy.deepcopy((signals, quotes, policy))
+    actual = replay.calibrate_relative_bracket(signals, quotes, policy, contract, is_end=120)
+    assert actual["stop_distance"] == actual["target_distance"] == "10"
+    assert (signals, quotes, policy) == frozen
+    signals["partitions"]["OOS"] = [{"action": "ENTRY", "triggered": True, "signal_time": 120}]
+    assert replay.calibrate_relative_bracket(signals, quotes + [[120001, "999", "999.05"]], policy, contract, is_end=120) == actual
+    with pytest.raises(ValueError, match="CALIBRATION_IS_BOUNDARY_UNSUPPORTED"):
+        replay.calibrate_relative_bracket(signals, quotes, policy, contract, is_end=60)
+
+
+def test_relative_policy_revision_requires_explicit_delegation(app):
+    subject, _, _ = app
+    with pytest.raises(ValueError, match="EXPLICIT_APPROVAL_REQUIRED"):
+        subject.revise_goal_replay_bracket("A", "not-approved", "stale")
+
+
+@pytest.mark.parametrize("research", ["capture"], indirect=True)
+def test_capture_only_prepares_without_financial_costs_and_never_certifies_them(research):
+    import csv
+    import io
+    root, proposal, original, policy, signals, source = research
+    record = copy.deepcopy(original)
+    record["pilot_tick_review"] = {"revision_id": proposal.head.revision_id,
+        "scope": proposal.scope.model_dump(mode="json"), "purpose": "BOUNDED_REPLAY_REQUIRES_NATIVE_TICK_COMPARISON",
+        "tick": {"dataset_id": source.folder.name, "manifest_sha256": source.manifest_checksum,
+                 "data_sha256": policy["tick_dataset_sha256"]}}
+    assumptions = {"initial_deposit": "1000", "currency": "USD", "leverage": 100}
+    now = datetime.now(timezone.utc)
+    with pytest.raises(ValueError, match="WINDOW_OR_COSTS_NOT_READY"):
+        prepare(research)
+    package = replay.prepare_capture(root, proposal, record, tester_assumptions=assumptions, now=now)
+    assert package == replay.prepare_capture(root, proposal, record, tester_assumptions=assumptions, now=now)
+    assert not package["strategy"]["simulate_orders"] and package["strategy"]["broker_utc_offset"] is None
+    assert package["strategy"]["tick_count"] == len(list(csv.reader(io.StringIO(package["files"]["ticks.tsv"]), delimiter="\t"))) - 1
+    assert "ApprovedResearchReplay=false" in package["files"]["SignalReplay.set"]
+    path = replay.publish_capture_package(root, package)
+    assert path == replay.publish_capture_package(root, package)
+    assert proposal.to_json() == original["proposal"]
+    expected = package["capture"]
+    ticks = expected["ticks"]
+    rows = [["CAPTURE_META", package["strategy_sha256"], "CONTINUOUS", 5000, package["strategy"]["custom_symbol"], "0.01", 2]]
+    rows += [["TICK", *tick] for tick in ticks]
+    for index, signal in enumerate(expected["signals"]):
+        observed = next(q[0] for q in ticks if q[0] > signal["signal_time"] * 1000)
+        rows.append(["SIGNAL", index, signal["signal_time"], signal["action"], int(signal["triggered"]), observed])
+    for label, boundary in (("IS_BOUNDARY", expected["split"]), ("WINDOW_END", expected["end"])):
+        rows.append(["CAPTURE_BOUNDARY", label, *next(tick for tick in ticks if tick[0] >= boundary * 1000)])
+    rows.append(["CAPTURE_COMPLETE"])
+    report = replay.normalize_capture(package, replay._csv(rows).encode())
+    assert report["byte_comparison"] == "MATCH" and not report["native_execution_attested"]
+    assert not report["financial_certification"] and "trades" not in report
+    for kind in ("ACTION", "DEAL", "EQUITY"):
+        with pytest.raises(ValueError, match="FINANCIAL_OR_UNEXPECTED"):
+            replay.normalize_capture(package, replay._csv([*rows[:-1], [kind, "forbidden"], rows[-1]]).encode())
+    damaged = copy.deepcopy(rows)
+    damaged[1][2] = "1"
+    with pytest.raises(ValueError, match="NATIVE_TICK_MISMATCH"):
+        replay.normalize_capture(package, replay._csv(damaged).encode())
+    changed = copy.deepcopy(package)
+    changed["capture"]["ticks"][0][1] = "1"
+    with pytest.raises(ValueError, match="BINDING_INVALID"):
+        replay.normalize_capture(changed, replay._csv(rows).encode())
+    record["pilot_tick_review"]["revision_id"] = "stale"
+    with pytest.raises(ValueError, match="APPROVED_TICK_SOURCE_REQUIRED"):
+        replay.prepare_capture(root, proposal, record, tester_assumptions=assumptions, now=now)
+
+
+@pytest.mark.parametrize("change,reason", [({"trade_stops_level": 100}, "STOPS_LEVEL"),
+                                          ({"trade_stops_level": None}, "NUMBER_UNAVAILABLE"),
+                                          ({"point": 0}, "CONTRACT_SNAPSHOT")])
+def test_relative_bracket_does_not_default_unknown_symbol_constraints(change, reason):
+    policy = {"profile": replay.RELATIVE_PROFILE, "side": "BUY", "stop_distance": "1",
+              "target_distance": "2", "volume": "0.01", "currency": "USD"}
+    contract = {"trade_tick_size": .01, "point": .01, "trade_tick_value": 1, "trade_stops_level": 0,
+                "volume_min": .01, "volume_max": 1, "volume_step": .01, "currency_profit": "USD"}
+    with pytest.raises(ValueError, match=reason):
+        replay._entry_loss(policy, {**contract, **change}, "99.95", "100")
+
+
+@pytest.mark.parametrize("research", ["relative"], indirect=True)
+@pytest.mark.parametrize("tamper", [False, True])
+def test_relative_native_transport_and_normalization(research, tamper):
+    package = prepare(research)
+    assert package == prepare(research)
+    assert package["partitions"]["IS"]["schedule_csv"].startswith("SIGNAL_REPLAY_V2,")
+    assert package["strategy"]["bracket_contract"]["rounding"] == "TICK_HALF_UP"
+    captures = {part: capture(package, part) for part in ("IS", "OOS")}
+    if tamper:
+        captures["IS"] = captures["IS"].replace(b"BRACKET,0,4000,3990", b"BRACKET,0,4000,3991")
+        with pytest.raises(ValueError, match="NATIVE_BRACKET_MISMATCH"):
+            normalize(package, captures)
+    else:
+        result, _ = normalize(package, captures)
+        assert Decimal(result["partitions"]["IS"]["trades"][0]["stop_loss"]) == Decimal("3990")
+
+
+@pytest.mark.parametrize("research", ["relative"], indirect=True)
+@pytest.mark.parametrize("open_end", [False, True])
+def test_continuous_replay_carries_position_and_never_invents_a_close(research, open_end):
+    import csv
+    import io
+    package = prepare(research, continuous=True)
+    assert set(package["partitions"]) == {"CONTINUOUS"}
+    assert package == prepare(research, continuous=True)
+    with pytest.raises(ValueError, match="LIFECYCLE_UNSUPPORTED"):
+        prepare(research, continuous="false")
+    schedule = package["partitions"]["CONTINUOUS"]
+    assert len(schedule["signals"]) == sum(len(rows) for rows in research[4]["result"]["partitions"].values())
+    assert schedule["schedule_csv"].startswith("SIGNAL_REPLAY_V3,")
+    rows = list(csv.reader(io.StringIO(capture(package, "CONTINUOUS").decode())))
+    entry = schedule["signals"][0]["signal_time"] * 1000 + 1
+    for label, boundary in (("IS_BOUNDARY", package["strategy"]["lifecycle"]["split"]), ("WINDOW_END", schedule["end"])):
+        quote = next(q for q in schedule["ticks"] if q[0] >= boundary * 1000)
+        positioned = label == "IS_BOUNDARY" or open_end
+        rows.insert(-1, ["STATE", label, quote[0], quote[1], quote[2], "999" if positioned else "1008",
+            "3" if positioned else "0", "BUY" if positioned else "NONE", entry if positioned else 0,
+            "4000" if positioned else "0", "0.01" if positioned else "0", "3990" if positioned else "0",
+            "4010" if positioned else "0", "0", "0"])
+    if open_end:
+        rows = [row for row in rows if not (row[0] == "DEAL" and row[5] == "OUT")]
+        # Explicit fixture account state; not a Python fill or realized-return calculation.
+        for row in rows:
+            if row[0] == "EQUITY" and int(row[1]) >= schedule["end"] * 1000 - 1:
+                row[2] = "999"
+        rows.insert(-1, ["POST_WINDOW_DEAL", "4", "3", schedule["end"] * 1000 + 1,
+                         "1", "0", "end of test", "8"])
+    captures = {"CONTINUOUS": replay._csv(rows).encode()}
+    result, _ = normalize(package, captures)
+    native = result["partitions"]["CONTINUOUS"]
+    assert result["schema_version"] == "r1-native-continuous-replay-result/v1"
+    assert result["research_verdict"] == "INCONCLUSIVE" and not result["realized_performance_pass"]
+    assert native["boundary_states"]["IS_BOUNDARY"]["position"] == "3"
+    assert native["signal_partition_counts"] == {part: len(rows) for part, rows in research[4]["result"]["partitions"].items()}
+    assert native["flat_at_end"] is (not open_end)
+    assert len(native["trades"]) == (0 if open_end else 1)
+    if open_end:
+        assert native["status"] == "OPEN_AT_WINDOW_END"
+        assert "exit" not in native["open_positions"][0] and "net_profit" not in native["open_positions"][0]
+        assert native["post_window_deals"][0]["classification"] == "TEST_END_LIQUIDATION"
+    for corruption in ("position", "quote", "missing", "equity"):
+        damaged = copy.deepcopy(rows)
+        state = next(row for row in damaged if row[:2] == ["STATE", "WINDOW_END"])
+        if corruption == "position": state[6] = "999"
+        elif corruption == "quote": state[3] = "1"
+        elif corruption == "equity": state[5] = "1"
+        else: damaged.remove(state)
+        with pytest.raises(ValueError, match="BOUNDARY"):
+            normalize(package, {"CONTINUOUS": replay._csv(damaged).encode()})
 
 
 @pytest.mark.parametrize("mutation", ["extra", "wrong_signal", "risk", "clock", "bracket", "approval", "costs"])
@@ -101,7 +339,127 @@ def test_rejects_unreviewed_or_unsupported_policy(research, mutation):
         prepare(research, policy, approval="0" * 64 if mutation == "approval" else None)
 
 
-@pytest.mark.parametrize("mutation", ["incomplete", "signal", "deal", "scope", "schedule", "model", "checksum", "tick_source", "missing_equity"])
+@pytest.mark.parametrize("mutation,reason", [
+    ("unapproved", "APPROVED_TICK_SOURCE_REQUIRED"),
+    ("manifest", "RESEARCH_SOURCE_PIN_MISMATCH"),
+    ("data", "TICK_PROVENANCE_MISMATCH"),
+    ("window", "TICK_WINDOW_OR_BOUNDARY_MISSING"),
+    ("gap", "TICK_MINUTE_GAP"),
+])
+def test_tick_approval_and_actual_coverage(research, mutation, reason):
+    from src.services.trading.research.historical_dataset import load_dataset
+
+    root, proposal, record, original, _, source = research
+    policy = dict(original)
+    manifest, ticks = load_dataset(source.folder, require_verified=False)
+    if mutation == "unapproved":
+        source = None
+    elif mutation == "manifest":
+        source = replace(source, manifest_checksum="0" * 64)
+    elif mutation == "data":
+        policy["tick_dataset_sha256"] = "0" * 64
+    else:
+        req = historical_requests(proposal)[0][0].export
+        window = proposal.head.content.development.historical_window
+        missing = int(utc(window.start).timestamp()) // 60
+        remaining = ticks[:-1] if mutation == "window" else [r for r in ticks if r["time_msc"] // 60000 != missing]
+        req = replace(req, kind="ticks",
+                      end=manifest["request"]["end"], warmup_records=1)
+        folder, manifest = persist_dataset(root / "mt5", req, remaining, contract={},
+                                           acquired_at=datetime.now(timezone.utc).isoformat())
+        source = ApprovedHistoricalSource(folder, manifest["manifest_checksum"], proposal.scope)
+        policy["tick_dataset_sha256"] = manifest["data_checksum"]
+    with pytest.raises(ValueError, match=reason):
+        replay.prepare_replay(root, proposal, record, policy, now=datetime.now(timezone.utc), tick_source=source,
+                              reviewed_policy_sha256=checksum(canonical_bytes(policy)))
+
+
+def test_tick_inspection_preserves_partial_and_does_not_approve(research):
+    root, proposal, record, policy, _, source = research
+    request = historical_requests(proposal)[0][0]
+    manifest, quotes = replay.inspect_replay_tick_archive(
+        source.folder, request.export, manifest_sha256=source.manifest_checksum,
+        data_sha256=policy["tick_dataset_sha256"], start=int(utc(request.start).timestamp()),
+        end=int(utc(request.end).timestamp()), now=datetime.now(timezone.utc),
+    )
+    assert manifest["quality"]["status"] == "PARTIAL" and quotes
+    with pytest.raises(ValueError, match="APPROVED_TICK_SOURCE_REQUIRED"):
+        replay.prepare_replay(root, proposal, record, policy, now=datetime.now(timezone.utc),
+                              reviewed_policy_sha256=checksum(canonical_bytes(policy)))
+
+
+def test_stage_pilot_once_preserves_rules_and_grants_no_approvals(app, research):
+    subject, db, _ = app
+    root, source_proposal, record, policy, _, tick_source = research
+    _, _, _, plan, scope, key, _ = subject._goal_research_context("B")
+    content = ResearchContent.model_validate({
+        **source_proposal.head.content.model_dump(), "evidence": (),
+    })
+    plan.constraints["trading_scope"] = source_proposal.scope.trading_scope
+    draft = ResearchProposal.from_plan(plan, scope=source_proposal.scope, origin="AI_RESEARCHED", content=content,
+                                      created_at=datetime.now(timezone.utc))
+    folder = root / "readiness"
+    raw = draft.to_json().encode()
+    _publish(folder, raw, prefix="proposal")
+    bar = next(iter(record["historical"].values()))
+    packet = {"proposal": {"proposal_id": draft.proposal_id, "revision_id": draft.head.revision_id,
+              "export_sha256": checksum(raw), "rules_sha256": rule_contract(draft)["rules_sha256"]},
+              "bar_source": {name: bar[name] for name in ("dataset_id", "manifest_sha256", "data_sha256")},
+              "tick_source": {"dataset_id": tick_source.folder.name, "manifest_sha256": tick_source.manifest_checksum,
+                              "data_sha256": policy["tick_dataset_sha256"], "status": "PARTIAL"},
+              "symbol_metadata": {}, "fixed_profile": {}, "missing_review": {"policy": []}}
+    payload = canonical_bytes(packet)
+    _publish(folder, payload, prefix="g4_pilot_review")
+    other = copy.deepcopy(db.docs["A"])
+    result = subject.stage_goal_replay_draft("B", key, checksum(payload))
+    proposal = result["proposal"]
+    assert proposal.head.content == draft.head.content and proposal.scope == scope
+    assert proposal.head.revision_id != draft.head.revision_id and not proposal.reviews
+    assert result == subject.stage_goal_replay_draft("B", key, checksum(payload))
+    assert subject.inspect_goal_historical_data("B")["requests"][0]["approval"] == "NOT_APPROVED"
+    staged = subject._goal_research_context("B")[6]
+    assert not {"feature_run", "signal_run", "signal_rules_review", "pilot_policy_review"} & staged.keys()
+    with pytest.raises(ValueError, match="EXPLICIT_APPROVAL"):
+        subject.review_goal_replay_policy("B", key, proposal.head.revision_id, {}, tick_approved=True, policy_approved=False)
+    with pytest.raises(ValueError, match="POLICY_NOT_REVIEWED"):
+        subject.prepare_goal_native_replay("B", key, proposal.head.revision_id)
+    assert db.docs["A"] == other
+
+
+@pytest.mark.parametrize("source_only", [False, True])
+def test_reviewed_pilot_policy_prepares_without_running_tester(app, research, source_only):
+    subject, db, _ = app
+    root, proposal, _, policy, _, source = research
+    _, _, _, _, _, key, _ = subject._goal_research_context("A")
+    names = ("volume", "stop_loss", "take_profit", "risk_cap", "risk_fraction", "initial_deposit",
+             "currency", "leverage", "server_utc_offset_seconds", "max_signal_delay_ms")
+    fields = {name: str(policy[name]) for name in names}
+    record = db.docs["A"]["research_proposals"][key]
+    record["pilot_review"] = {"missing_review": {"policy": list(names)},
+        "specification_sha256": checksum(canonical_bytes(
+            proposal.head.content.development.model_dump(mode="json", exclude={"transaction_costs"}))),
+        "tick_source": {"dataset_id": source.folder.name, "manifest_sha256": source.manifest_checksum,
+                        "data_sha256": policy["tick_dataset_sha256"]}}
+    revision = proposal.head.revision_id
+    if source_only:
+        subject.review_goal_replay_policy("A", key, revision, {}, tick_approved=True, policy_approved=False,
+                                          source_only=True, delegated_by_operator=True)
+        saved = subject._goal_research_context("A")[6]
+        assert saved["pilot_tick_review"]["archive_status"] == "PARTIAL"
+        assert saved["pilot_tick_review"]["approval_provenance"] == "OPERATOR_DELEGATED_CODEX"
+        assert "pilot_policy_review" not in saved
+        with pytest.raises(ValueError, match="POLICY_NOT_REVIEWED"):
+            subject.prepare_goal_native_replay("A", key, revision)
+        return
+    subject.review_goal_replay_policy("A", key, revision, fields, tick_approved=True, policy_approved=True)
+    result = subject.prepare_goal_native_replay("A", key, revision)
+    assert (root / "results" / result).is_file()
+    assert subject.prepare_goal_native_replay("A", key, revision) == result
+    assert not list((root / "results").glob("native_tester_receipt*"))
+
+
+@pytest.mark.parametrize("mutation", ["incomplete", "signal", "deal", "scope", "schedule", "model", "checksum",
+                                      "tick_source", "missing_equity", "different_tick", "missing_tick", "different_deal_quote"])
 def test_rejects_unbound_or_incomplete_native_capture(research, mutation):
     package = copy.deepcopy(prepare(research))
     captures = {part: capture(package, part) for part in ("IS", "OOS")}
@@ -124,6 +482,13 @@ def test_rejects_unbound_or_incomplete_native_capture(research, mutation):
         lines = captures["IS"].splitlines(keepends=True)
         index = next(i for i, row in enumerate(lines) if row.endswith(b",999\n"))
         captures["IS"] = b"".join(lines[:index] + lines[index + 1:])
+    elif mutation in {"missing_tick", "different_tick"}:
+        lines = captures["IS"].splitlines(keepends=True)
+        index = next(i for i, row in enumerate(lines) if row.startswith(b"TICK,"))
+        lines[index] = b"" if mutation == "missing_tick" else lines[index].replace(b"3999.95", b"3999.94")
+        captures["IS"] = b"".join(lines)
+    elif mutation == "different_deal_quote":
+        captures["IS"] = captures["IS"].replace(b",3999.95,4000,0,-1,", b",3999.94,4000,0,-1,")
     else:
         changes["tick_dataset_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="BACKTEST_REPLAY_"):
@@ -142,16 +507,18 @@ def test_archived_real_16_half_tick_regression_math_not_native_execution():
 def test_short_rule_exit_uses_native_references_and_both_deal_costs():
     signals = [{"signal_time": 11, "rule": "short", "action": "ENTRY", "triggered": True},
                {"signal_time": 12, "rule": "close", "action": "EXIT", "triggered": True}]
-    rows = [["META", "a" * 64, "IS", 5000, "USD", "0.01"], ["EQUITY", 10000, "1000"],
+    rows = [["META", "a" * 64, "IS", 5000, "USD", "0.01", 100], ["EQUITY", 10000, "1000"],
             ["SIGNAL", 0, 11, "ENTRY", 1, 11001], ["ACTION", 0, 1, 2, "4000", "10"], ["EQUITY", 11001, "999"],
             ["SIGNAL", 1, 12, "EXIT", 1, 12001], ["ACTION", 1, 4, 5, "3995", "0"], ["EQUITY", 12001, "1003"],
             ["EQUITY", 13000, "1003"], ["DEAL", 1, 2, 3, 11001, "IN", "SELL", "RULE",
             "4000", "0.01", "4000", "4000.05", "0", "-1", "0", "0"],
             ["DEAL", 4, 5, 3, 12001, "OUT", "BUY", "RULE",
             "3995", "0.01", "3994.95", "3995", "5", "-1", "0", "0"], ["COMPLETE"]]
-    _, result = replay._partition(replay._csv(rows), "IS", "a" * 64, {"start": 10, "end": 13, "signals": signals},
+    ticks = [[11001, "4000", "4000.05"], [12001, "3994.95", "3995"], [13001, "4000", "4000.05"]]
+    rows[1:1] = [["TICK", *quote] for quote in ticks]
+    _, result = replay._partition(replay._csv(rows), "IS", "a" * 64, {"start": 10, "end": 13, "signals": signals, "ticks": ticks},
         {"currency": "USD", "side": "SELL", "volume": "0.01", "stop_loss": "4010", "take_profit": "3990",
-         "risk_cap": "10", "max_signal_delay_ms": 100})
+         "risk_cap": "10", "max_signal_delay_ms": 100, "initial_deposit": "1000", "leverage": 100})
     trade = result["trades"][0]
     assert trade["exit_rule"] == "close" and trade["exit_signal_time"] == 12
     assert trade["gross_profit"] == "5" and trade["net_profit"] == "3" and trade["commission"] == "-2"

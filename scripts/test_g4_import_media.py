@@ -433,6 +433,185 @@ def test_actual_history_comparison_offline(history_comparison_program, scenario)
     assert completed.returncode == 0, scenario + completed.stdout + completed.stderr
 
 
+def test_replay_global_rename_is_exact_and_capture_order_guards_unchanged():
+    source = media.RESEARCH_SOURCE.with_name("SignalReplay.mq5").read_bytes()
+    library = media.RESEARCH_SOURCE.with_name("ParityDecimal.mqh").read_bytes()
+    inverse = source
+    for new, old in ((b"replay_output_handle", b"out"), (b"replay_price_digits", b"digits"), (b"replay_point_size", b"point")):
+        assert re.search(rb"\b" + new + rb"\b", source)
+        assert not re.search(rb"\b" + old + rb"\b", source)
+        assert not re.search(rb"\b" + new + rb"\b", library)
+        inverse = re.sub(rb"\b" + new + rb"\b", old, inverse)
+    # The previously compiled source is the oracle: no operator, branch or literal may change.
+    assert checksum(inverse) == "4b935dcb71551b9359c2a1493111d01d315f7ed43cbd824728c62a98dc3f7e16"
+    assert checksum(library) == "5cddea29b14501bc2fe1988448eae5f46de9b2cb9ce1962153c528bc5c569465"
+    assert b"if(CaptureOnly || !TesterOnly() || !ApprovedResearchReplay || OrdersTotal()!=0 || PositionsTotal()>1) return false;" in source
+    assert b"if(!CaptureOnly && signal.triggered==1 && signal.time<end_ms)" in source
+    assert b"!OrderCheck(request,check) || !TesterOnly() || !OrderSend(request,result)" in source
+
+
+@pytest.fixture
+def financial_candidate(tmp_path, monkeypatch):
+    # Typed contract fixture only; never evidence of a native financial run.
+    ints = dict(digits=3, trade_calc_mode=0, trade_exemode=2, filling_mode=3, order_mode=127, trade_mode=4,
+                trade_stops_level=0, margin_hedged_use_leg=False, swap_mode=1, swap_rollover3days=3)
+    nums = dict(point=.001, trade_tick_size=.001, trade_tick_value=.1, trade_tick_value_profit=.1,
+                trade_tick_value_loss=.1, trade_contract_size=100., volume_min=.01, volume_max=200.,
+                volume_step=.01, margin_initial=0., margin_maintenance=0., margin_hedged=0., swap_long=-1., swap_short=0.)
+    snapshot = dict(schema_version="g4-current-symbol-observation/v1", symbol="XAUUSDm", account_environment="DEMO",
+                    source="MT5_AUTHENTICATED_LOCAL_TERMINAL", historical_validity="UNKNOWN_CURRENT_SNAPSHOT_ONLY",
+                    execution_allowed=False, contract={**ints, **nums, "currency_base": "XAU", "currency_profit": "USD", "currency_margin": "XAU"})
+    comparison = dict(schema_version="r1-native-capture-comparison/v1", purpose="CAPTURE_ONLY", byte_comparison="MATCH",
+                      tick_matches=52073, signal_matches=290, execution_allowed=False, financial_certification=False,
+                      native_execution_attested=False, capture_sha256="a" * 64, strategy_sha256="b" * 64)
+    raw = canonical_bytes(comparison)
+    source = (media.RESEARCH_SOURCE.parent / "G4FinancialProfile.mq5").read_text()
+    # Only the fixture target suffix changes; all actual helper control flow is retained.
+    source = source.replace('"XAUUSD_G4FIN_f8a7d0a0"', f'"XAUUSD_G4FIN_{checksum(raw)[:8]}"')
+    (tmp_path / "G4FinancialProfile.mq5").write_text(source)
+    monkeypatch.setattr(media, "RESEARCH_SOURCE", tmp_path / "G4Import.mq5")
+    return snapshot, comparison
+
+
+@pytest.mark.parametrize("mutation", [None, "pin", "real", "missing_margin", "nonfinite", "filling", "certified", "unsafe_source"])
+def test_financial_candidate_pins_and_authority_fail_closed(financial_candidate, mutation):
+    snapshot, comparison = financial_candidate
+    if mutation == "real": snapshot["account_environment"] = "REAL"
+    if mutation == "missing_margin": snapshot["contract"].pop("currency_margin")
+    if mutation == "nonfinite": snapshot["contract"]["swap_long"] = "NaN"
+    if mutation == "filling": snapshot["contract"]["filling_mode"] = 0
+    if mutation == "certified": comparison["financial_certification"] = True
+    if mutation == "unsafe_source":
+        source = media.RESEARCH_SOURCE.parent / "G4FinancialProfile.mq5"
+        source.write_text(source.read_text().replace("ApproveNewResearchProfile=false", "ApproveNewResearchProfile=true"))
+    raw, evidence = canonical_bytes(snapshot), canonical_bytes(comparison)
+    args = raw, "0" * 64 if mutation == "pin" else checksum(raw), evidence, checksum(evidence)
+    if mutation:
+        with pytest.raises(ValueError): media.prepare_financial_profile(*args)
+        return
+    payload, manifest = media.prepare_financial_profile(*args)
+    assert media.prepare_financial_profile(*args) == (payload, manifest)
+    assert not manifest["profile_creation_authorized"] and not manifest["tester_run_authorized"]
+    assert b'RefText(SYMBOL_CURRENCY_MARGIN,"XAU")' in payload["G4FinancialProfilePins.mqh"]
+    assert b"SameNum(SYMBOL_MARGIN_INITIAL)" in payload["G4FinancialProfilePins.mqh"]
+    assert b"SameSessions(false)" in payload["G4FinancialProfilePins.mqh"]
+    source = payload["G4FinancialProfile.mq5"].decode()
+    assert "TERMINAL_CONNECTED" in source and "ACCOUNT_TRADE_MODE_DEMO" in source
+    assert source.index("if(!ApproveNewResearchProfile)") < source.index("if(!CustomSymbolCreate(")
+    assert source.index("if(!ReferenceMatchesSnapshot() || !FinancialReadback())") < source.index("int written_ticks=")
+    assert "SameSourceHistory(G4_SOURCE_SYMBOL,bars,ticks,true)" in source
+    assert not re.search(r"\b(OrderSend|CustomSymbolDelete|CustomSymbolSetInteger|CustomSymbolSetDouble)\s*\(", source)
+    assert "SymbolSelect(G4_SOURCE_SYMBOL" not in source and "SymbolSelect(G4_BROKER_ORIGIN" not in source
+
+
+def test_financial_actual_control_flow_offline(financial_candidate, tmp_path):
+    """Existing C++ stub pattern executes helper control flow, never MT5 or broker fills."""
+    compiler = shutil.which("g++")
+    if compiler is None:
+        pytest.skip("C++ compiler unavailable for offline helper checks")
+    snapshot, comparison = financial_candidate
+    raw, evidence = canonical_bytes(snapshot), canonical_bytes(comparison)
+    payload, manifest = media.prepare_financial_profile(raw, checksum(raw), evidence, checksum(evidence))
+    header = payload["G4FinancialProfilePins.mqh"].decode()
+    source = payload["G4FinancialProfile.mq5"].decode().replace('#include "G4FinancialProfilePins.mqh"', header)
+    source = "\n".join(line for line in source.splitlines() if not line.startswith("#property"))
+    source = source.replace("input bool", "bool")
+    source = re.sub(r"(MqlRates|MqlTick) &(\w+)\[\]", r"std::vector<\1> &\2", source)
+    source = re.sub(r"(MqlRates|MqlTick) (\w+)\[\];", r"std::vector<\1> \2;", source)
+    fixed = {"SYMBOL_TRADE_MODE_DISABLED": 0, "SYMBOL_TRADE_MODE_FULL": 4, "SYMBOL_CHART_MODE_BID": 0,
+             "ACCOUNT_TRADE_MODE_DEMO": 0}
+    names = sorted(set(re.findall(r"\b(?:SYMBOL|MQL|TERMINAL|ACCOUNT|ORDER_TYPE)_[A-Z0-9_]+\b", source)))
+    enums = "enum {" + ",".join(f"{name}={fixed.get(name, 100+i)}" for i, name in enumerate(names)) + "};\n"
+    setup = []
+    for prop, value in re.findall(r"RefInt\((SYMBOL_[A-Z0-9_]+),([^\)]+)\)", header):
+        setup.append(f"integers[{prop}]={value};")
+    for prop, value in re.findall(r"RefNum\((SYMBOL_[A-Z0-9_]+),([^\)]+)\)", header):
+        setup.append(f"numbers[{prop}]={value};")
+    for prop, value in re.findall(r'RefText\((SYMBOL_[A-Z0-9_]+),("[A-Z]+")\)', header):
+        setup.append(f"texts[{prop}]={value};")
+    program = r'''
+#include <cassert>
+#include <cmath>
+#include <climits>
+#include <map>
+#include <string>
+#include <vector>
+using string=std::string; using datetime=long long; using uint=unsigned int; using ulong=unsigned long;
+using ENUM_SYMBOL_INFO_INTEGER=int;using ENUM_SYMBOL_INFO_DOUBLE=int;using ENUM_SYMBOL_INFO_STRING=int;
+using ENUM_ORDER_TYPE=int;using ENUM_DAY_OF_WEEK=int;
+ENUMS
+const int COPY_TICKS_ALL=0;
+struct MqlRates { datetime time=0; double open=1,high=2,low=.5,close=1; long tick_volume=1,real_volume=0; int spread=1; };
+struct MqlTick { datetime time=0; long long time_msc=0; double bid=1,ask=2,last=0; uint flags=6; ulong volume=0; double volume_real=0; };
+std::map<int,long> integers; std::map<int,double> numbers; std::map<int,string> texts;
+std::vector<MqlRates> bars; std::vector<MqlTick> ticks;
+const string target_name="TARGET";
+int scenario=0,creates=0,writes=0,error_code=0;bool reported=false;
+void ResetLastError(){error_code=0;} int GetLastError(){return error_code;}
+bool MathIsValidNumber(double n){return std::isfinite(n);}
+string EnumToString(int n){return std::to_string(n);}
+template<class... T> void PrintFormat(const char* message,T...){if(string(message).find("G4_FIN_PROFILE_CANDIDATE_MATCH")==0) reported=true;}
+void Print(const char*){}
+long MQLInfoInteger(int){return 0;}
+long TerminalInfoInteger(int property){return scenario==1 && property==TERMINAL_CONNECTED;}
+long AccountInfoInteger(int property){return property==ACCOUNT_LOGIN?1:(scenario==2?2:ACCOUNT_TRADE_MODE_DEMO);}
+bool SymbolExist(string symbol,bool &custom){custom=symbol!="XAUUSDm";return symbol!=target_name || scenario==3;}
+bool SymbolSelect(string symbol,bool){assert(symbol==target_name);return true;}
+bool SymbolInfoInteger(string symbol,int property,long &value){value=symbol=="XAUUSD_G4Rf0386d9a" && property==SYMBOL_TRADE_MODE?0:integers[property];return true;}
+bool SymbolInfoDouble(string,int property,double &value){value=numbers[property];return true;}
+bool SymbolInfoString(string symbol,int property,string &value){value=texts[property];if(property==SYMBOL_CURRENCY_MARGIN && (scenario==4 || (scenario==5 && symbol==target_name)))value="USD";return true;}
+bool SymbolInfoMarginRate(string symbol,int,double &initial,double &maintenance){initial=scenario==9 && symbol==target_name?2:1;maintenance=1;return true;}
+bool SymbolInfoSessionQuote(string symbol,int,uint index,datetime &first,datetime &last){
+ if(scenario==10){error_code=4302;return false;}
+ if(scenario==11 && index==0){first=symbol==target_name?1:0;last=86400;return true;}
+ error_code=4307;return false;
+}
+bool SymbolInfoSessionTrade(string symbol,int day,uint index,datetime &first,datetime &last){return SymbolInfoSessionQuote(symbol,day,index,first,last);}
+bool CustomSymbolCreate(string symbol,string,string origin){assert(symbol==target_name && origin=="XAUUSDm");creates++;return true;}
+bool CustomSymbolSetString(string symbol,int property,string){assert(symbol==target_name && property==SYMBOL_DESCRIPTION);return true;}
+int CopyRates(string symbol,int,datetime,datetime,std::vector<MqlRates>& out){out=bars;if(scenario==8 && writes==2 && symbol=="XAUUSD_G4Rf0386d9a")out[0].open=3;return (int)out.size();}
+int CopyTicksRange(string,std::vector<MqlTick>& out,int,ulong,ulong){out=ticks;return (int)out.size();}
+template<class T> void ArraySetAsSeries(std::vector<T>&,bool){}
+int CustomTicksReplace(string symbol,long long,long long,std::vector<MqlTick>&){assert(symbol==target_name);writes++;return scenario==6?-1:63156;}
+int CustomRatesReplace(string symbol,datetime,datetime,std::vector<MqlRates>&){assert(symbol==target_name);writes++;return 546;}
+const int PERIOD_M1=1;
+SOURCE
+int main(int argc,char** argv){
+ assert(argc==2);scenario=std::stoi(argv[1]);
+ SETUP
+ bars.resize(546);for(int i=0;i<546;i++)bars[i].time=1000+i*60;
+ ticks.resize(63156);for(int i=0;i<63156;i++){ticks[i].time=1000+i;ticks[i].time_msc=ticks[i].time*1000;}
+ ApproveNewResearchProfile=scenario!=0;OnStart();
+ if(scenario<5){assert(creates==0 && writes==0 && !reported);}
+ if(scenario==5 || scenario>=9){assert(creates==1 && writes==0 && !reported);}
+ if(scenario==6){assert(creates==1 && writes==1 && !reported);}
+ if(scenario==7){assert(creates==1 && writes==2 && reported);}
+ if(scenario==8){assert(creates==1 && writes==2 && !reported);}
+}
+'''.replace("ENUMS", enums).replace("TARGET", manifest["symbol"]).replace("SOURCE", source).replace("SETUP", "\n".join(setup))
+    fixture, binary = tmp_path / "financial.cpp", tmp_path / "financial.exe"
+    fixture.write_text(program, encoding="ascii")
+    compiled = subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(fixture), "-o", str(binary)], capture_output=True, text=True, timeout=30)
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    for case in range(12):
+        completed = subprocess.run([str(binary), str(case)], capture_output=True, text=True, timeout=5)
+        assert completed.returncode == 0, f"case={case}: {completed.stdout}{completed.stderr}"
+
+
+def test_financial_candidate_cli_is_prepare_only_no_overwrite(financial_candidate, tmp_path, monkeypatch):
+    snapshot, comparison = financial_candidate
+    a, b, output = tmp_path / "snapshot.json", tmp_path / "comparison.json", tmp_path / "prepared"
+    a.write_bytes(canonical_bytes(snapshot)); b.write_bytes(canonical_bytes(comparison))
+    monkeypatch.setattr("sys.argv", ["g4_prepare_import", "--financial-snapshot", str(a), "--sha256", checksum(a.read_bytes()),
+        "--capture-comparison", str(b), "--comparison-sha256", checksum(b.read_bytes()), "--output", str(output)])
+    media.main()
+    before = {p.name: p.read_bytes() for p in output.iterdir()}
+    assert set(before) == {"G4FinancialProfile.mq5", "G4FinancialProfilePins.mqh", "financial_profile_manifest.json"}
+    assert json.loads(before["financial_profile_manifest.json"])["profile_creation_authorized"] is False
+    with pytest.raises(FileExistsError): media.main()
+    assert {p.name: p.read_bytes() for p in output.iterdir()} == before
+
+
 def boundary_package(package):
     # Controlled fixture: add a real-shaped boundary record, not evidence of native success.
     changed = copy.deepcopy(package)
@@ -594,6 +773,83 @@ def prestart_source(tmp_path, mutation=None):
     if mutation == "gap":
         del rows[2]
     return persist_dataset(tmp_path, request, rows, contract={}, acquired_at="2026-11-13T00:00:00Z")
+
+
+@pytest.mark.parametrize("mutation", [None, "pin", "gap", "same_day", "symbol", "data",
+                                    "incremental", "prior_pin", "prior_overlap", "prior_data"])
+def test_predate_warmup_supplement_is_pinned_additive_and_before_tester_date(package, tmp_path, mutation):
+    from datetime import datetime, timezone, timedelta
+    earlier, earlier_manifest = prestart_source(tmp_path / "earlier")
+    raw = canonical_bytes(boundary_package(package))
+    files, _ = media.prepare(raw, checksum(raw), recovery_mode="IMPORT", prestart_folder=earlier,
+                            prestart_manifest_sha256=earlier_manifest["manifest_checksum"])
+    original = tmp_path / "import"
+    original.mkdir()
+    for name, content in files.items():
+        (original / name).write_bytes(content)
+    before = {name: (original / name).read_bytes() for name in files}
+    start = datetime(2026, 11, 4 if mutation == "same_day" else 3, 20, tzinfo=timezone.utc)
+    end = start + timedelta(minutes=100)
+    request = HistoricalDataRequest("EURUSD" if mutation == "symbol" else "XAUUSD", "XAUUSDm", "M1",
+                                    start.isoformat(), end.isoformat(), warmup_records=1)
+    rows = [dict(time=int(start.timestamp()) + i * 60, open=10.123, high=11.234, low=9.001,
+                 close=10.234, tick_volume=2, real_volume=0, spread=240) for i in range(100)]
+    if mutation == "gap":
+        del rows[40]
+    dataset, manifest = persist_dataset(tmp_path / "warmup", request, rows, contract={},
+                                       acquired_at="2026-11-16T00:00:00Z")
+    kwargs = {}
+    incremental = mutation in {"incremental", "prior_pin", "prior_overlap", "prior_data"}
+    if incremental:
+        prior_files, _ = media.prepare_prestart_update(original, checksum(files["manifest.json"]), dataset, manifest["manifest_checksum"])
+        prior_folder = tmp_path / "prior"
+        prior_folder.mkdir()
+        for name, content in prior_files.items():
+            (prior_folder / name).write_bytes(content)
+        kwargs = {"preserved_prestart_directory": prior_folder,
+                  "preserved_prestart_manifest_sha256": "0" * 64 if mutation == "prior_pin" else checksum(prior_files["prestart_manifest.json"])}
+        if mutation == "prior_data":
+            (prior_folder / "prestart.tsv").write_bytes(b"changed")
+        if mutation != "prior_overlap":
+            end, start = start, start - timedelta(minutes=200)
+        else:
+            end, start = start + timedelta(minutes=1), start - timedelta(minutes=199)
+        request = HistoricalDataRequest("XAUUSD", "XAUUSDm", "M1", start.isoformat(), end.isoformat(), warmup_records=1)
+        rows = [dict(time=int(start.timestamp()) + i * 60, open=10.123, high=11.234, low=9.001,
+                     close=10.234, tick_volume=2, real_volume=0, spread=240) for i in range(200)]
+        dataset, manifest = persist_dataset(tmp_path / "increment", request, rows, contract={}, acquired_at="2026-11-17T00:00:00Z")
+    pin = "0" * 64 if mutation == "pin" else manifest["manifest_checksum"]
+    if mutation == "data":
+        with (dataset / "data.jsonl").open("ab") as stream:
+            stream.write(b" ")
+    args = (original, checksum(files["manifest.json"]), dataset, pin)
+    if mutation and mutation != "incremental":
+        with pytest.raises(ValueError):
+            media.prepare_prestart_update(*args, **kwargs)
+    else:
+        payload, supplement = media.prepare_prestart_update(*args, **kwargs)
+        assert media.prepare_prestart_update(*args, **kwargs) == (payload, supplement)
+        count = 200 if incremental else 100
+        assert supplement["count"] == count and supplement["native_status"] == "NOT_RUN"
+        assert supplement["preserved_prestart_count"] == (100 if incremental else 0)
+        assert supplement["symbol"] == json.loads(files["manifest.json"])["custom_symbol"]
+        assert len(payload["prestart.tsv"].splitlines()) == count + 1
+        assert (b"2026.11.03\t16:40:00" if incremental else b"2026.11.03\t20:00:00") in payload["prestart.tsv"]
+        if incremental:
+            assert payload["preserved_prestart.tsv"] == prior_files["prestart.tsv"]
+        assert payload["G4Verify.mq5"] == media.RESEARCH_SOURCE.read_bytes()
+        assert b"G4_VERIFICATION_ONLY" in payload["G4ImportPins.mqh"]
+        helper = payload["G4Warmup.mq5"].decode()
+        assert "input bool ApprovePrestartUpdate=false" in helper
+        assert helper.count("CustomRatesUpdate(G4_SYMBOL,warmup,G4_WARMUP_BARS)") == 1
+        assert helper.index("CompareHistory(source,source_ticks,baseline,before_ticks,comparison)") < helper.index("int updated=CustomRatesUpdate")
+        assert helper.index("SameRate(prior[i],before[i])") < helper.index("int updated=CustomRatesUpdate")
+        assert "before[i].time<G4_TESTER_START" in helper
+        assert "warmup[i].time>=before[0].time" in helper
+        assert "SameRate(before[i],preserved[i])" in helper
+        assert "after_ticks[i].flags!=before_ticks[i].flags" in helper
+        assert not re.search(r"\b(OrderSend|CustomTicks\w*|CustomRatesReplace|CustomSymbol\w*|SymbolSelect)\s*\(", helper)
+    assert {name: (original / name).read_bytes() for name in files} == before
 
 
 def test_245_bars_preserve_original_window_ticks_and_provenance(package, tmp_path):

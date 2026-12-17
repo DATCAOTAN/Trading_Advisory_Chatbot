@@ -259,6 +259,24 @@ def dataset_folder(root: Path, dataset_id: str) -> Path:
     return _local(_local(root / "mt5") / dataset_id)
 
 
+def inspect_local_bar_export(root: Path, expected: HistoricalDataRequest, dataset_id: str, manifest_sha256: str, *, now: datetime) -> dict:
+    """Read an exact local export for source review; do not approve it."""
+    if expected.kind != "bars" or not re.fullmatch(r"[a-f0-9]{64}", manifest_sha256):
+        raise ValueError("RESEARCH_LOCAL_SOURCE_PIN_INVALID")
+    folder = dataset_folder(root, dataset_id)
+    _local(folder / "manifest.json")
+    _local(folder / "data.jsonl")
+    manifest, _ = load_dataset(folder, expected_manifest_checksum=manifest_sha256)
+    if manifest["request"] != asdict(expected):
+        raise ValueError("RESEARCH_EXPORT_REQUEST_MISMATCH")
+    if (manifest["source"] != "MT5_AUTHENTICATED_LOCAL_TERMINAL" or manifest["account_environment"] != "DEMO"
+            or manifest["artifact_type"] != "RESEARCH_DATASET" or manifest["execution_authority"] is not False):
+        raise ValueError("RESEARCH_SOURCE_PROVENANCE_MISMATCH")
+    if not utc(expected.end) <= utc(manifest["acquired_at"]) <= utc(now):
+        raise ValueError("RESEARCH_SOURCE_TIME_INVALID")
+    return manifest
+
+
 def receive_history_export(root: Path, response: dict, expected: HistoricalDataRequest) -> tuple[Path, dict]:
     if response.get("status") != "EXPORTED" or response.get("execution_allowed") is not False:
         raise ValueError("RESEARCH_HISTORY_ACQUISITION_BLOCKED")

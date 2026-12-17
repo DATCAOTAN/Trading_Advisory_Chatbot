@@ -374,3 +374,32 @@ CAPTURE_ONLY run (not FULL_BACKTEST), at most one session and no auto retry:
 Current authorization: NOT_GRANTED for Tester. No VM, MetaEditor, Tester,
 verifier or import was executed. Next native operation is exactly this
 capture-only pilot, after the bounded scope and remaining binary gates pass.
+
+### Superseding status: recovered G3/G4 sources (2026-12-17)
+
+The procedure above is historical, not an instruction to repeat the run.
+G3 math was operator-reported 146/146 in guest, not a trusted receipt.
+G4 V2 CAPTURE_ONLY normalized MATCH: 52,073 ticks, 290 observations, both
+boundaries. This compares supplied data, not fills or independent signal parity.
+Keep the PARTIAL archive classification and diagnostic-only OOS.
+
+The source paths for offline preparation are:
+
+- G3: `scripts/g3_verify_math_media.ps1`, `scripts/g3_math_once.ps1` and
+  `scripts/g3_quarantine_math_output.py`. Do not reprovision the existing guest.
+- Review: `scripts/g4_operator_review.py` is for a staged research conversation
+  on loopback only. Review is not native execution authorization.
+- Import: `scripts/g4_prepare_import.py` preserves the imported alias binding;
+  `prepare_prestart_update` prepares additive history only. Keep the existing
+  CAPTURE symbol unchanged. `scripts/g4_capture_lifecycle_check.py` checks
+  scheduled events, not native position truth.
+- Financial: `prepare_financial_profile` takes the pinned current DEMO snapshot
+  and normalized comparison. Keep its generated header, manifest and binary
+  private. These inputs cannot certify historical margin, server clock or swap.
+
+The pinned Financial Profile Service compiled cleanly but its one approved
+attempt stopped before creation: CAPTURE safety or reference financial
+snapshot mismatch. Inspect existing Experts records between
+`G4_FIN_PROFILE_BEGIN` and the stop for `G4_FIN_REF_*` read=0 or match=0.
+Without the full block the failed predicate is unknown. No automatic retry,
+new symbol, import, Tester authorization or financial certification follows.

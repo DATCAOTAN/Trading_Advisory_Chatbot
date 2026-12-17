@@ -351,6 +351,7 @@ class RAGOrchestrator:
         if expected_tail is not None and tail != expected_tail:
             raise ValueError("RESEARCH_BRIEF_STALE")
         proposal = None
+        pilot_rules_confirmed = False
         if record and record.get("status") == "SAVED":
             from src.services.trading.research.data_integration import approved_sources
             from src.services.trading.research.evidence_verification import HistoricalEvidenceVerifier
@@ -363,12 +364,356 @@ class RAGOrchestrator:
             if (proposal.brief != expected_brief or proposal.origin != "AI_RESEARCHED"
                     or proposal.head.revision_id != record["head_revision_id"]):
                 raise ValueError("RESEARCH_PROPOSAL_BINDING_INVALID")
+            if record.get("pilot_review"):
+                from src.services.trading.research.historical_signals import rule_contract
+                receipt = record.get("signal_rules_review", {})
+                reviewed = next((item for item in proposal.revisions if item.revision_id == receipt.get("revision_id")), None)
+                pilot_rules_confirmed = (receipt.get("purpose") == "HISTORICAL_SIGNALS_ONLY"
+                    and receipt.get("rules_sha256") == rule_contract(proposal)["rules_sha256"]
+                    and reviewed is not None
+                    and reviewed.content.hypothesis_fingerprint() == proposal.head.content.hypothesis_fingerprint())
         return {
             "key": key, "brief": plan.constraints["research_brief"], "proposal": proposal,
+            "pilot_review": record.get("pilot_review") if record else None,
+            "pilot_policy_review": record.get("pilot_policy_review") if record else None,
+            "pilot_tick_review": record.get("pilot_tick_review") if record else None,
+            "pilot_bracket_revisions": record.get("pilot_bracket_revisions", []) if record else [],
+            "pilot_scenario_draft": record.get("pilot_scenario_draft") if record else None,
+            "pilot_rules_confirmed": pilot_rules_confirmed,
             "status": record["status"] if record else "NOT_GENERATED",
             "reason": record.get("reason", "") if record else "", "execution_allowed": False,
             "generation_token": checksum(canonical_bytes(record)) if record else None,
         }
+
+    def stage_goal_replay_draft(self, session_id, key, review_sha256):
+        from dataclasses import asdict
+        from src.services.trading.research.data_integration import dataset_folder, historical_requests, inspect_local_bar_export
+        from src.services.trading.research.historical_dataset import canonical_bytes, checksum, utc
+        from src.services.trading.research.historical_signals import rule_contract
+        from src.services.trading.research.input_package import _local
+        from src.services.trading.research.native_replay import inspect_replay_tick_archive
+        from src.services.trading.research.proposal import ResearchProposal, ResearchScope
+
+        root = Config.DATA_DIR / "research"
+
+        def pinned(prefix, pin):
+            if not isinstance(pin, str) or not re.fullmatch(r"[a-f0-9]{64}", pin):
+                raise ValueError("RESEARCH_REPLAY_DRAFT_PIN_INVALID")
+            with _local(root / "readiness" / f"{prefix}_{pin}.json").open("rb") as stream:
+                payload = stream.read(1024 * 1024 + 1)
+            if len(payload) > 1024 * 1024 or checksum(payload) != pin:
+                raise ValueError("RESEARCH_REPLAY_DRAFT_PIN_INVALID")
+            return payload
+
+        history, messages, tail, plan, scope, key, record = self._goal_research_context(session_id, key)
+        if record:
+            if (record.get("pilot_review") or {}).get("review_sha256") == review_sha256:
+                return self.inspect_goal_research(session_id)
+            raise ValueError("RESEARCH_REPLAY_DRAFT_REQUIRES_SEPARATE_CHAT")
+        packet = json.loads(pinned("g4_pilot_review", review_sha256))
+        origin = packet["proposal"]
+        payload = pinned("proposal", origin["export_sha256"]).decode()
+        draft = ResearchProposal.replay(payload, scope=ResearchScope.model_validate(json.loads(payload)["scope"]))
+        if (draft.proposal_id != origin["proposal_id"] or draft.head.revision_id != origin["revision_id"]
+                or draft.origin != "AI_RESEARCHED" or draft.reviews or len(draft.revisions) != 1
+                or draft.head.content.strategy is not None
+                or draft.review_status(draft.head.revision_id) != "EVIDENCE_PENDING"
+                or any(item.status != "PENDING" for item in draft.head.content.evidence)):
+            raise ValueError("RESEARCH_REPLAY_DRAFT_NOT_PENDING")
+        proposal = ResearchProposal.from_plan(plan, scope=scope, origin=draft.origin,
+                                              content=draft.head.content, created_at=draft.head.created_at)
+        if proposal.brief.model_dump(exclude={"request_id"}) != draft.brief.model_dump(exclude={"request_id"}):
+            raise ValueError("RESEARCH_REPLAY_DRAFT_BRIEF_MISMATCH")
+        requests, blockers = historical_requests(proposal)
+        if blockers or len(requests) != 1 or rule_contract(proposal)["rules_sha256"] != origin["rules_sha256"]:
+            raise ValueError("RESEARCH_REPLAY_DRAFT_SPECIFICATION_MISMATCH")
+        request = requests[0]
+        bar, tick = packet["bar_source"], packet["tick_source"]
+        now = datetime.now(timezone.utc)
+        manifest = inspect_local_bar_export(root, request.export, bar["dataset_id"], bar["manifest_sha256"], now=now)
+        if manifest["data_checksum"] != bar["data_sha256"]:
+            raise ValueError("RESEARCH_REPLAY_DRAFT_BAR_PIN_MISMATCH")
+        inspect_replay_tick_archive(dataset_folder(root, tick["dataset_id"]), request.export,
+                                    manifest_sha256=tick["manifest_sha256"], data_sha256=tick["data_sha256"],
+                                    start=int(utc(request.export.start).timestamp()), end=int(utc(request.end).timestamp()), now=now)
+        selected = {"request": asdict(request), "status": "ACQUIRED",
+                    **{name: bar[name] for name in ("dataset_id", "manifest_sha256", "data_sha256")}}
+        review = {"review_sha256": review_sha256, "draft": origin, "imported_revision_id": proposal.head.revision_id,
+                  "bar_source": bar, "tick_source": tick, "symbol_metadata": packet["symbol_metadata"],
+                  "fixed_profile": packet["fixed_profile"], "missing_review": packet["missing_review"],
+                  "specification_sha256": checksum(canonical_bytes(
+                      proposal.head.content.development.model_dump(mode="json", exclude={"transaction_costs"})))}
+        saved = {"status": "SAVED", "proposal": proposal.to_json(), "head_revision_id": proposal.head.revision_id,
+                 "historical": {request.request_id: selected}, "pilot_review": review}
+        if not history.save_research_state(session_id, count=len(messages), tail=tail, key=key, expected=None, record=saved):
+            current = self.inspect_goal_research(session_id)
+            if (current.get("pilot_review") or {}).get("review_sha256") == review_sha256:
+                return current
+            raise ValueError("RESEARCH_REVISION_CONFLICT")
+        return self.inspect_goal_research(session_id)
+
+    def inspect_goal_replay_policy_preview(self, session_id, key, revision_id, *, scenario=None):
+        from src.services.trading.market.timeframes import timeframe_duration_seconds
+        from src.services.trading.research.data_integration import dataset_folder, historical_requests
+        from src.services.trading.research.historical_dataset import canonical_bytes, checksum, utc
+        from src.services.trading.research.native_replay import inspect_replay_tick_archive, preview_buy_policy
+
+        self._goal_research_context(session_id, key)
+        view = self.inspect_goal_research(session_id)
+        proposal, review = view["proposal"], view["pilot_review"]
+        if not proposal or not review or proposal.head.revision_id != revision_id:
+            raise ValueError("RESEARCH_REVISION_CONFLICT")
+        development = proposal.head.content.development
+        if not development or checksum(canonical_bytes(development.model_dump(mode="json", exclude={"transaction_costs"}))) != review["specification_sha256"]:
+            raise ValueError("RESEARCH_REPLAY_DRAFT_SPECIFICATION_MISMATCH")
+        if scenario is None and view["pilot_scenario_draft"]:
+            return view["pilot_scenario_draft"]["preview"]
+        requests, blockers = historical_requests(proposal)
+        if blockers or len(requests) != 1:
+            raise ValueError("BACKTEST_REPLAY_SINGLE_MARKET_TIMEFRAME_REQUIRED")
+        request = requests[0]
+        start, split, end = (int(utc(value).timestamp()) for value in (request.start, request.split, request.end))
+        tick = review["tick_source"]
+        root = Config.DATA_DIR / "research"
+        manifest, quotes = inspect_replay_tick_archive(dataset_folder(root, tick["dataset_id"]), request.export,
+            manifest_sha256=tick["manifest_sha256"], data_sha256=tick["data_sha256"], start=start, end=end,
+            now=datetime.now(timezone.utc))
+        windows = ((start, split),) if scenario is not None else ((start, split), (split, end))
+        if scenario is not None:
+            quotes = [quote for quote in quotes if quote[0] < split * 1000]
+        return preview_buy_policy(manifest["contract"], quotes, windows,
+                                  timeframe_duration_seconds(request.export.timeframe), scenario=scenario)
+
+    def stage_goal_replay_scenario(self, session_id, key, revision_id, scenario):
+        """Persist research draft fields only. Never write a review or computation claim."""
+        history, messages, tail, _, _, key, record = self._goal_research_context(session_id, key)
+        if not record or record["head_revision_id"] != revision_id or record.get("pilot_policy_review"):
+            raise ValueError("RESEARCH_REPLAY_DRAFT_STALE_OR_REVIEWED")
+        prior = record.get("pilot_scenario_draft")
+        if prior:
+            if prior["assumptions"] == scenario:
+                return prior
+            raise ValueError("RESEARCH_REPLAY_SCENARIO_ALREADY_FROZEN")
+        preview = self.inspect_goal_replay_policy_preview(session_id, key, revision_id, scenario=scenario)
+        draft = {"assumptions": scenario, "preview": preview, "source_revision_id": revision_id}
+        if not history.save_research_state(session_id, count=len(messages), tail=tail, key=key, expected=record,
+                                           record={**record, "pilot_scenario_draft": draft}):
+            raise ValueError("RESEARCH_REVISION_CONFLICT")
+        return draft
+
+    def review_goal_replay_policy(self, session_id, key, revision_id, fields, *, tick_approved, policy_approved,
+                                 source_only=False, delegated_by_operator=False):
+        from src.services.trading.research.data_integration import cost_readiness
+        from src.services.trading.research.historical_dataset import canonical_bytes, checksum
+        from src.services.trading.research.native_backtest import _number
+
+        history, messages, tail, _, scope, key, record = self._goal_research_context(session_id, key)
+        view = self.inspect_goal_research(session_id)
+        proposal, review = view["proposal"], view["pilot_review"]
+        if not proposal or not review or proposal.head.revision_id != revision_id:
+            raise ValueError("RESEARCH_REVISION_CONFLICT")
+        if source_only is True:
+            from src.services.trading.research.data_integration import dataset_folder, historical_requests
+            from src.services.trading.research.historical_dataset import utc
+            from src.services.trading.research.native_replay import inspect_replay_tick_archive
+
+            if tick_approved is not True or policy_approved is not False or fields:
+                raise ValueError("RESEARCH_REPLAY_EXPLICIT_APPROVAL_REQUIRED")
+            requests, blockers = historical_requests(proposal)
+            if blockers or len(requests) != 1:
+                raise ValueError("BACKTEST_REPLAY_SINGLE_MARKET_TIMEFRAME_REQUIRED")
+            request, tick = requests[0], review["tick_source"]
+            inspect_replay_tick_archive(dataset_folder(Config.DATA_DIR / "research", tick["dataset_id"]), request.export,
+                manifest_sha256=tick["manifest_sha256"], data_sha256=tick["data_sha256"],
+                start=int(utc(request.start).timestamp()), end=int(utc(request.end).timestamp()), now=datetime.now(timezone.utc))
+            receipt = {"revision_id": revision_id, "scope": scope.model_dump(mode="json"),
+                "tick": {name: tick[name] for name in ("dataset_id", "manifest_sha256", "data_sha256")},
+                "purpose": "BOUNDED_REPLAY_REQUIRES_NATIVE_TICK_COMPARISON", "archive_status": "PARTIAL",
+                "approval_provenance": "OPERATOR_DELEGATED_CODEX" if delegated_by_operator is True else "OPERATOR_REVIEW"}
+            saved = {**record, "pilot_tick_review": receipt}
+            if saved != record and not history.save_research_state(session_id, count=len(messages), tail=tail, key=key,
+                                                                   expected=record, record=saved):
+                raise ValueError("RESEARCH_REVISION_CONFLICT")
+            return
+        if tick_approved is not True or policy_approved is not True:
+            raise ValueError("RESEARCH_REPLAY_EXPLICIT_APPROVAL_REQUIRED")
+        specification = proposal.head.content.development
+        if not specification or checksum(canonical_bytes(specification.model_dump(mode="json", exclude={"transaction_costs"}))) != review["specification_sha256"]:
+            raise ValueError("RESEARCH_REPLAY_DRAFT_SPECIFICATION_MISMATCH")
+        costs = cost_readiness(proposal)
+        if costs["missing"]:
+            raise ValueError("BACKTEST_USER_CONFIRMED_COSTS_REQUIRED")
+        from src.services.trading.research.native_replay import RELATIVE_PROFILE
+        relative = fields.get("profile") == RELATIVE_PROFILE
+        names = set(review["missing_review"]["policy"])
+        if relative:
+            names = (names - {"stop_loss", "take_profit"}) | {"profile", "stop_distance", "target_distance"}
+            revisions = record.get("pilot_bracket_revisions", [])
+            locked = revisions[-1] if revisions else {}
+            if (locked.get("revision_id") != revision_id or locked.get("decision") != "APPROVED_RESEARCH_BRACKET_ONLY"
+                    or any(str(fields.get(name)) != str(value) for name, value in locked.get("policy", {}).items()
+                           if name != "side")):
+                raise ValueError("BACKTEST_REPLAY_RELATIVE_POLICY_NOT_REVIEWED")
+        if set(fields) != names:
+            raise ValueError("BACKTEST_REPLAY_POLICY_UNSUPPORTED")
+        fields = dict(fields)
+        if view["pilot_scenario_draft"]:
+            frozen = view["pilot_scenario_draft"]["preview"]["fields"]
+            if not relative and any(fields[name] != str(value) for name, value in frozen.items() if name in fields):
+                raise ValueError("BACKTEST_REPLAY_IS_BRACKET_FROZEN")
+            scenario_costs = view["pilot_scenario_draft"]["assumptions"]["cost_drafts"]
+            if any(costs["assumptions"][name]["value"] != scenario_costs[name]["value"]
+                   or costs["assumptions"][name]["unit"] != scenario_costs[name]["unit"]
+                   for name in ("commission", "slippage")):
+                raise ValueError("BACKTEST_REPLAY_DELEGATED_COST_SCENARIO_MISMATCH")
+        brackets = ("stop_distance", "target_distance") if relative else ("stop_loss", "take_profit")
+        for name in ("volume", "risk_cap", "risk_fraction", *brackets, "initial_deposit"):
+            if _number(fields[name]) <= 0:
+                raise ValueError("BACKTEST_REPLAY_POLICY_UNSUPPORTED")
+        if ((not relative and _number(fields["stop_loss"]) >= _number(fields["take_profit"])) or _number(fields["risk_fraction"]) > 1
+                or not re.fullmatch("[A-Z]{3}", fields["currency"])):
+            raise ValueError("BACKTEST_REPLAY_POLICY_UNSUPPORTED")
+        for name in ("leverage", "server_utc_offset_seconds", "max_signal_delay_ms"):
+            if not re.fullmatch(r"-?[0-9]{1,9}", fields[name]):
+                raise ValueError("BACKTEST_REPLAY_POLICY_UNSUPPORTED")
+            fields[name] = int(fields[name])
+        if (fields["leverage"] <= 0 or abs(fields["server_utc_offset_seconds"]) >= 86400
+                or not 0 < fields["max_signal_delay_ms"] <= 86400000):
+            raise ValueError("BACKTEST_REPLAY_POLICY_UNSUPPORTED")
+        tick = review["tick_source"]
+        reviewed = {"fields": fields, "cost_assumptions_sha256": checksum(canonical_bytes(costs["assumptions"])),
+                    "tick": {name: tick[name] for name in ("dataset_id", "manifest_sha256", "data_sha256")},
+                    "scope": scope.model_dump(mode="json"), "specification_sha256": review["specification_sha256"]}
+        saved = {**record, "pilot_policy_review": reviewed}
+        if saved != record and not history.save_research_state(session_id, count=len(messages), tail=tail, key=key,
+                                                               expected=record, record=saved):
+            raise ValueError("RESEARCH_REVISION_CONFLICT")
+
+    def revise_goal_replay_bracket(self, session_id, key, revision_id, *, delegated_by_operator=False):
+        from bisect import bisect_right
+        from decimal import Decimal
+        from src.services.trading.research.data_integration import dataset_folder, historical_requests
+        from src.services.trading.research.historical_dataset import canonical_bytes, checksum, utc
+        from src.services.trading.research.input_package import _publish
+        from src.services.trading.research.native_replay import (
+            PROFILE, calibrate_relative_bracket, entry_bracket, inspect_replay_tick_archive, _entry_loss, _scenario_cost,
+        )
+
+        if delegated_by_operator is not True:
+            raise ValueError("RESEARCH_REPLAY_EXPLICIT_APPROVAL_REQUIRED")
+        history, messages, tail, _, scope, _, record = self._goal_research_context(session_id, key)
+        view = self.inspect_goal_research(session_id)
+        proposal, review = view["proposal"], view["pilot_review"]
+        if not proposal or proposal.head.revision_id != revision_id or not review:
+            raise ValueError("RESEARCH_REVISION_CONFLICT")
+        signals = self.inspect_goal_research_signals(session_id)
+        if signals["status"] != "PASS":
+            raise ValueError("BACKTEST_APPROVED_SIGNALS_REQUIRED")
+        tick = review["tick_source"]
+        receipt = record.get("pilot_tick_review", {})
+        expected_tick = {name: tick[name] for name in ("dataset_id", "manifest_sha256", "data_sha256")}
+        if (receipt.get("revision_id") != revision_id or receipt.get("tick") != expected_tick
+                or receipt.get("scope") != scope.model_dump(mode="json")):
+            raise ValueError("BACKTEST_REPLAY_APPROVED_TICK_SOURCE_REQUIRED")
+        request = historical_requests(proposal)[0][0]
+        root = Config.DATA_DIR / "research"
+        manifest, quotes = inspect_replay_tick_archive(dataset_folder(root, tick["dataset_id"]), request.export,
+            manifest_sha256=tick["manifest_sha256"], data_sha256=tick["data_sha256"],
+            start=int(utc(request.start).timestamp()), end=int(utc(request.end).timestamp()), now=datetime.now(timezone.utc))
+        original = {"profile": PROFILE, **record["pilot_scenario_draft"]["preview"]["fields"]}
+        calibration = calibrate_relative_bracket(signals["result"], quotes, original, manifest["contract"],
+                                                 is_end=int(utc(request.split).timestamp()))
+        policy = {name: value for name, value in original.items() if name not in {"profile", "stop_loss", "take_profit"}}
+        policy.update({name: calibration[name] for name in ("profile", "stop_distance", "target_distance")})
+        scenario = record["pilot_scenario_draft"]["assumptions"]
+        buffer, cost = _scenario_cost(manifest["contract"], policy["volume"],
+                                      scenario["commission_per_lot_round_trip"], scenario["slippage_points"])
+        times, checks = [row[0] for row in quotes], []
+        budget = min(Decimal(policy["risk_cap"]), Decimal(policy["initial_deposit"]) * Decimal(policy["risk_fraction"]))
+        for partition, rows in signals["result"]["partitions"].items():
+            for signal in rows:
+                if signal["action"] != "ENTRY" or signal["triggered"] is not True:
+                    continue
+                index = bisect_right(times, signal["signal_time"] * 1000)
+                if index == len(quotes):
+                    raise ValueError("BACKTEST_REPLAY_SIGNAL_TICK_MISSING")
+                stamp, bid, ask = quotes[index]
+                stop, target = entry_bracket(policy, manifest["contract"], bid, ask)
+                loss = _entry_loss(policy, manifest["contract"], bid, ask)
+                if loss + cost > budget or Decimal(ask) + buffer >= target or stamp - signal["signal_time"] * 1000 > policy["max_signal_delay_ms"]:
+                    raise ValueError("BACKTEST_REPLAY_SIGNAL_RELATIVE_POLICY_INVALID")
+                try:
+                    _entry_loss(original, manifest["contract"], bid, ask)
+                    previous = "VALID"
+                except ValueError as exc:
+                    previous = str(exc)
+                checks.append({"partition": partition, "signal_time": signal["signal_time"], "time_msc": stamp,
+                    "bid": bid, "ask": ask, "stop_loss": str(stop), "take_profit": str(target),
+                    "risk_before_swap": str(loss + cost), "previous_absolute_bracket": previous})
+        revised = {"schema_version": "r1-replay-bracket-policy/v1", "proposal_id": proposal.proposal_id,
+            "revision_id": revision_id, "scope": scope.model_dump(mode="json"), "signal_sha256": signals["result_sha256"],
+            "tick": expected_tick, "policy": policy, "calibration": calibration, "entry_checks": checks,
+            "research_assumptions": {**scenario, "provenance": "OPERATOR_SELECTED_RESEARCH_ASSUMPTIONS"},
+            "approval_provenance": "OPERATOR_DELEGATED_CODEX",
+            "decision": "APPROVED_RESEARCH_BRACKET_ONLY", "execution_allowed": False,
+            "blockers": ["ROLLOVER_OR_SWAP_MODEL_UNVERIFIED", "OFFLINE_SYMBOL_AND_CLOCK_NOT_QUALIFIED"]}
+        pin = checksum(canonical_bytes(revised))
+        path = _publish(root / "results", canonical_bytes(revised), prefix="replay_policy")
+        revisions = record.get("pilot_bracket_revisions", [])
+        if any(item["sha256"] == pin for item in revisions):
+            return self.inspect_goal_research(session_id)
+        saved = {**record, "pilot_bracket_revisions": [*revisions, {"sha256": pin, "path": str(path.relative_to(Config.DATA_DIR)),
+            "policy": policy, "revision_id": revision_id, "decision": revised["decision"]}]}
+        if not history.save_research_state(session_id, count=len(messages), tail=tail, key=key, expected=record, record=saved):
+            raise ValueError("RESEARCH_REVISION_CONFLICT")
+        return self.inspect_goal_research(session_id)
+
+    def prepare_goal_native_replay(self, session_id, key, revision_id, *, continuous=False, purpose="FULL_BACKTEST"):
+        from src.services.trading.research.data_integration import cost_readiness, dataset_folder
+        from src.services.trading.research.evidence_verification import ApprovedHistoricalSource
+        from src.services.trading.research.historical_dataset import canonical_bytes, checksum
+        from src.services.trading.research.native_replay import PROFILE, prepare_replay, publish_replay_package
+
+        _, _, _, _, scope, _, record = self._goal_research_context(session_id, key)
+        view = self.inspect_goal_research(session_id)
+        proposal = view["proposal"]
+        if not proposal or proposal.head.revision_id != revision_id:
+            raise ValueError("RESEARCH_REVISION_CONFLICT")
+        if purpose == "CAPTURE_ONLY":
+            from src.services.trading.research.native_replay import prepare_capture, publish_capture_package
+            revisions = record.get("pilot_bracket_revisions", [])
+            selected = revisions[-1] if revisions else {}
+            if selected.get("revision_id") != revision_id or selected.get("decision") != "APPROVED_RESEARCH_BRACKET_ONLY":
+                raise ValueError("BACKTEST_CAPTURE_TESTER_ASSUMPTIONS_REQUIRED")
+            assumptions = {name: selected["policy"][name] for name in ("initial_deposit", "currency", "leverage")}
+            package = prepare_capture(Config.DATA_DIR / "research", proposal, record,
+                                      tester_assumptions=assumptions, now=datetime.now(timezone.utc))
+            return publish_capture_package(Config.DATA_DIR / "research", package).name
+        if purpose != "FULL_BACKTEST":
+            raise ValueError("BACKTEST_REPLAY_PURPOSE_UNSUPPORTED")
+        reviewed = record.get("pilot_policy_review")
+        costs = cost_readiness(proposal)
+        spec = proposal.head.content.development
+        if (not reviewed or not spec or costs["missing"] or reviewed["scope"] != scope.model_dump(mode="json")
+                or reviewed["cost_assumptions_sha256"] != checksum(canonical_bytes(costs["assumptions"]))
+                or reviewed["specification_sha256"] != checksum(canonical_bytes(
+                    spec.model_dump(mode="json", exclude={"transaction_costs"})))):
+            raise ValueError("BACKTEST_REPLAY_POLICY_NOT_REVIEWED")
+        if record.get("pilot_scenario_draft"):
+            # The current replay contract cannot prove that no position crosses rollover.
+            raise ValueError("BACKTEST_REPLAY_ROLLOVER_OR_SWAP_MODEL_UNVERIFIED")
+        signal = record.get("signal_run", {}).get("result_sha256")
+        if not signal:
+            raise ValueError("BACKTEST_APPROVED_SIGNALS_REQUIRED")
+        root = Config.DATA_DIR / "research"
+        tick = reviewed["tick"]
+        policy = {"profile": PROFILE, **reviewed["fields"], "side": "BUY", "deviation_points": 0,
+                  "signal_sha256": signal, "tick_dataset_sha256": tick["data_sha256"],
+                  "cost_assumptions_sha256": reviewed["cost_assumptions_sha256"]}
+        package = prepare_replay(root, proposal, record, policy, reviewed_policy_sha256=checksum(canonical_bytes(policy)),
+                                 now=datetime.now(timezone.utc), continuous=continuous, tick_source=ApprovedHistoricalSource(
+                                     dataset_folder(root, tick["dataset_id"]), tick["manifest_sha256"], scope))
+        return publish_replay_package(root, package).name
 
     def generate_goal_research(self, session_id: str, key: str, *, retry=False, expected_generation=None) -> dict:
         history, _, _, _, _, _, record = self._goal_research_context(session_id, key)
@@ -453,7 +798,8 @@ class RAGOrchestrator:
             raise ValueError("RESEARCH_REVISION_CONFLICT")
         return self.inspect_goal_research(session_id)
 
-    def develop_goal_research(self, session_id, key, revision_id, *, development_json=None, confirmed_signal_rules=False):
+    def develop_goal_research(self, session_id, key, revision_id, *, development_json=None, confirmed_signal_rules=False,
+                              delegated_by_operator=False):
         from src.services.trading.reasoning.llm_adapter import ProjectLLMReasoningProvider
         from src.services.trading.research.proposal import ResearchContent, ResearchDevelopment, develop_research_strategy
         from src.services.trading.research.data_integration import approved_sources
@@ -498,6 +844,8 @@ class RAGOrchestrator:
                 from src.services.trading.research.historical_signals import rule_contract
                 saved["signal_rules_review"] = {"revision_id": updated.head.revision_id,
                     "rules_sha256": rule_contract(updated)["rules_sha256"], "purpose": "HISTORICAL_SIGNALS_ONLY"}
+                if delegated_by_operator is True:
+                    saved["signal_rules_review"]["approval_provenance"] = "OPERATOR_DELEGATED_CODEX"
             if not history.save_research_state(session_id, count=len(messages), tail=tail, key=key,
                                               expected=record, record=saved):
                 raise ValueError("RESEARCH_REVISION_CONFLICT")
@@ -542,10 +890,12 @@ class RAGOrchestrator:
                 "status": "HISTORICAL_ACQUISITION_PENDING_USER_INPUT" if window is None or window.start is None or window.end is None else "HISTORICAL_SCOPE_DEFINED",
                 "is_oos": "MISSING_TYPED_BOUNDARIES" if window is None or window.split is None else "BOUNDARIES_DEFINED_NOT_EVALUATED"}
 
-    def acquire_goal_history(self, session_id, key, revision_id, request_id, *, retry=False):
+    def acquire_goal_history(self, session_id, key, revision_id, request_id, *, retry=False, local_source=None):
         from dataclasses import asdict
         from src.services.trading.execution.mt5_bridge_write_skeleton.client import MT5BridgeWriteSkeletonClient
-        from src.services.trading.research.data_integration import historical_requests, matching_history, receive_history_export
+        from src.services.trading.research.data_integration import (
+            historical_requests, inspect_local_bar_export, matching_history, receive_history_export,
+        )
 
         history, _, _, _, _, _, _ = self._goal_research_context(session_id, key)
         with history.research_generation_lock(key):
@@ -558,6 +908,21 @@ class RAGOrchestrator:
             if request is None:
                 raise ValueError("RESEARCH_HISTORICAL_REQUEST_STALE")
             storage_key, prior = matching_history(record, request)
+            if local_source is not None:
+                if prior and prior["status"] not in {"FAILED", "ACQUIRED"}:
+                    raise ValueError("RESEARCH_HISTORY_ACQUISITION_IN_PROGRESS")
+                if prior and prior["status"] == "ACQUIRED":
+                    if local_source != (prior["dataset_id"], prior["manifest_sha256"]):
+                        raise ValueError("RESEARCH_LOCAL_SOURCE_ALREADY_SELECTED")
+                    return self.inspect_goal_historical_data(session_id)
+                manifest = inspect_local_bar_export(Config.DATA_DIR / "research", request.export, *local_source,
+                                                    now=datetime.now(timezone.utc))
+                item = {"request": asdict(request), "status": "ACQUIRED", "dataset_id": manifest["dataset_id"],
+                        "manifest_sha256": manifest["manifest_checksum"], "data_sha256": manifest["data_checksum"]}
+                updated = {**record, "historical": {**record.get("historical", {}), storage_key: item}}
+                if not history.save_research_state(session_id, count=len(messages), tail=tail, key=key, expected=record, record=updated):
+                    raise ValueError("RESEARCH_REVISION_CONFLICT")
+                return self.inspect_goal_historical_data(session_id)
             if prior and (prior["status"] == "ACQUIRED" or not retry):
                 return self.inspect_goal_historical_data(session_id)
             claim = {"request": asdict(request), "status": "ACQUIRING", "attempt_id": uuid.uuid4().hex}
@@ -584,7 +949,7 @@ class RAGOrchestrator:
                 raise ValueError("RESEARCH_REVISION_CONFLICT")
         return self.inspect_goal_historical_data(session_id)
 
-    def approve_goal_history(self, session_id, key, revision_id, request_id, manifest_sha256):
+    def approve_goal_history(self, session_id, key, revision_id, request_id, manifest_sha256, *, delegated_by_operator=False):
         from src.services.trading.research.data_integration import historical_requests, matching_history, dataset_folder, approved_sources
         from src.services.trading.research.evidence_verification import ApprovedHistoricalSource, HistoricalEvidenceVerifier, HISTORICAL_EVALUATION_VERSION
         from src.services.trading.research.proposal import EvidenceReference, ResearchContent
@@ -623,13 +988,15 @@ class RAGOrchestrator:
                     "dataset_id": folder.name, "manifest_sha256": manifest_sha256, "data_sha256": manifest["data_checksum"],
                     "request_id": request_id, "approved_at": datetime.now(timezone.utc).isoformat()}
         approval = item.get("source_approval") or approval
+        if delegated_by_operator is True:
+            approval = {**approval, "approval_provenance": "OPERATOR_DELEGATED_CODEX"}
         saved = {**record, "proposal": updated.to_json(), "head_revision_id": updated.head.revision_id,
                  "historical": {**record.get("historical", {}), storage_key: {**item, "source_approval": approval}}}
         if not history.save_research_state(session_id, count=len(messages), tail=tail, key=key, expected=record, record=saved):
             raise ValueError("RESEARCH_REVISION_CONFLICT")
         return self.inspect_goal_historical_data(session_id)
 
-    def review_goal_research(self, session_id, key, revision_id):
+    def review_goal_research(self, session_id, key, revision_id, *, delegated_by_operator=False):
         from src.services.trading.research.data_integration import approved_sources
         from src.services.trading.research.evidence_verification import HistoricalEvidenceVerifier
         history, messages, tail, _, scope, _, record = self._goal_research_context(session_id, key)
@@ -645,7 +1012,10 @@ class RAGOrchestrator:
         reviewed = current.review(scope=scope, revision_id=revision_id, decision="ACCEPTED_FOR_NEXT_RESEARCH_STAGE",
                                   reviewed_at=datetime.now(timezone.utc), verify_evidence=verifier)
         saved = {**record, "proposal": reviewed.to_json()}
-        if reviewed != current and not history.save_research_state(session_id, count=len(messages), tail=tail, key=key,
+        if delegated_by_operator is True:
+            saved["research_review_provenance"] = {"revision_id": revision_id,
+                "decision": "ACCEPTED_FOR_NEXT_RESEARCH_STAGE", "approval_provenance": "OPERATOR_DELEGATED_CODEX"}
+        if saved != record and not history.save_research_state(session_id, count=len(messages), tail=tail, key=key,
                                                                   expected=record, record=saved):
             raise ValueError("RESEARCH_REVISION_CONFLICT")
         return self.inspect_goal_historical_data(session_id)
